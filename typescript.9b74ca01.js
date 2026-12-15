@@ -915,6 +915,7 @@ class $72ac21d1510dfdd7$export$3ce8012b5e409885 extends $72ac21d1510dfdd7$export
 
 
 const $6992e0dc3956a534$var$SHF_EXECINSTR = 0x4;
+const $6992e0dc3956a534$var$SHT_PROGBITS = 1;
 const $6992e0dc3956a534$var$SHT_SYMTAB = 2;
 const $6992e0dc3956a534$var$SHT_STRTAB = 3;
 function $6992e0dc3956a534$export$5002bf0f162fa76a(data) {
@@ -941,10 +942,37 @@ async function $6992e0dc3956a534$export$cb034a18878e2a2f(name, data, rom = false
         lines: rom ? [] : (0, $683d3888e3057d3e$export$97756d394f96f606)(bytes)
     };
 }
+function $6992e0dc3956a534$export$62b1525f0bfe11af(name, data) {
+    const bytes = $6992e0dc3956a534$export$5002bf0f162fa76a(data);
+    const sections = $6992e0dc3956a534$var$readSections(bytes).filter((section)=>section.type === $6992e0dc3956a534$var$SHT_PROGBITS && section.size > 0 && section.offset >= 0 && section.size <= bytes.length && section.offset <= bytes.length - section.size).map((section)=>({
+            name: section.name,
+            addr: section.addr,
+            offset: section.offset,
+            size: section.size
+        }));
+    return {
+        name: name,
+        bytes: bytes,
+        sections: sections
+    };
+}
+function $6992e0dc3956a534$export$5d02416da374ec0d(elf, addr, length) {
+    const sections = addr >>> 24 === 0 ? elf.sections.filter((section)=>section.name === ".noload") : elf.sections;
+    for (const section of sections){
+        if (addr < section.addr || addr >= section.addr + section.size) continue;
+        const start = section.offset + (addr - section.addr);
+        const end = section.offset + section.size;
+        if (start < section.offset || start >= end || start >= elf.bytes.length) continue;
+        const data = elf.bytes.subarray(start, Math.min(end, elf.bytes.length));
+        if (data.length === 0) continue;
+        const endOffset = length !== undefined ? length : data.indexOf(0);
+        if (endOffset >= 0) return data.subarray(0, Math.min(endOffset, data.length));
+    }
+    return null;
+}
 function $6992e0dc3956a534$export$726012a0f9594f47(bytes) {
-    if (bytes.length < 52 || bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) throw new (0, $72ac21d1510dfdd7$export$2d93515331bae263)("Not an ELF file");
+    const sections = $6992e0dc3956a534$var$readSections(bytes);
     const elf64 = bytes[4] === 2;
-    if (bytes[4] !== 1 && !elf64) throw new (0, $72ac21d1510dfdd7$export$2d93515331bae263)("Unsupported ELF class");
     const little = bytes[5] !== 2;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const readU16 = (offset)=>view.getUint16(offset, little);
@@ -955,33 +983,6 @@ function $6992e0dc3956a534$export$726012a0f9594f47(bytes) {
         return high * 0x100000000 + low;
     };
     const readAddr = elf64 ? readU64 : (offset)=>readU32(offset);
-    const shoff = readAddr(elf64 ? 40 : 32);
-    const shentsize = readU16(elf64 ? 58 : 46);
-    const shnum = readU16(elf64 ? 60 : 48);
-    const headerBytes = shoff + shnum * shentsize;
-    if (shoff <= 0 || shentsize < (elf64 ? 64 : 40) || headerBytes > bytes.length) throw new (0, $72ac21d1510dfdd7$export$2d93515331bae263)("ELF section headers are truncated");
-    const sections = [];
-    for(let index = 0; index < shnum; index += 1){
-        const base = shoff + index * shentsize;
-        if (elf64) sections.push({
-            type: readU32(base + 4),
-            flags: readAddr(base + 8),
-            addr: readAddr(base + 16),
-            offset: readAddr(base + 24),
-            size: readAddr(base + 32),
-            link: readU32(base + 40),
-            entsize: readAddr(base + 56)
-        });
-        else sections.push({
-            type: readU32(base + 4),
-            flags: readU32(base + 8),
-            addr: readU32(base + 12),
-            offset: readU32(base + 16),
-            size: readU32(base + 20),
-            link: readU32(base + 24),
-            entsize: readU32(base + 36)
-        });
-    }
     const ranges = sections.filter((section)=>(section.flags & $6992e0dc3956a534$var$SHF_EXECINSTR) !== 0 && section.size > 0).map((section)=>({
             start: section.addr,
             end: section.addr + section.size
@@ -1016,6 +1017,72 @@ function $6992e0dc3956a534$export$726012a0f9594f47(bytes) {
         ranges: ranges,
         symbols: symbols
     };
+}
+/**
+ * Read section headers, including each section name.
+ * @param {Uint8Array} bytes ELF bytes.
+ * @returns {Section[]} Sections in file order.
+ */ function $6992e0dc3956a534$var$readSections(bytes) {
+    if (bytes.length < 52 || bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) throw new (0, $72ac21d1510dfdd7$export$2d93515331bae263)("Not an ELF file");
+    const elf64 = bytes[4] === 2;
+    if (bytes[4] !== 1 && !elf64) throw new (0, $72ac21d1510dfdd7$export$2d93515331bae263)("Unsupported ELF class");
+    const little = bytes[5] !== 2;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const readU16 = (offset)=>view.getUint16(offset, little);
+    const readU32 = (offset)=>view.getUint32(offset, little);
+    const readU64 = (offset)=>{
+        const low = little ? view.getUint32(offset, true) : view.getUint32(offset + 4, false);
+        const high = little ? view.getUint32(offset + 4, true) : view.getUint32(offset, false);
+        return high * 0x100000000 + low;
+    };
+    const readAddr = elf64 ? readU64 : (offset)=>readU32(offset);
+    const shoff = readAddr(elf64 ? 40 : 32);
+    const shentsize = readU16(elf64 ? 58 : 46);
+    const shnum = readU16(elf64 ? 60 : 48);
+    const shstrndx = readU16(elf64 ? 62 : 50);
+    const headerBytes = shoff + shnum * shentsize;
+    if (shoff <= 0 || shentsize < (elf64 ? 64 : 40) || headerBytes > bytes.length) throw new (0, $72ac21d1510dfdd7$export$2d93515331bae263)("ELF section headers are truncated");
+    const sections = [];
+    const nameOffsets = [];
+    for(let index = 0; index < shnum; index += 1){
+        const base = shoff + index * shentsize;
+        nameOffsets.push(readU32(base));
+        if (elf64) sections.push({
+            name: "",
+            type: readU32(base + 4),
+            flags: readAddr(base + 8),
+            addr: readAddr(base + 16),
+            offset: readAddr(base + 24),
+            size: readAddr(base + 32),
+            link: readU32(base + 40),
+            entsize: readAddr(base + 56)
+        });
+        else sections.push({
+            name: "",
+            type: readU32(base + 4),
+            flags: readU32(base + 8),
+            addr: readU32(base + 12),
+            offset: readU32(base + 16),
+            size: readU32(base + 20),
+            link: readU32(base + 24),
+            entsize: readU32(base + 36)
+        });
+    }
+    const table = sections[shstrndx];
+    for(let index = 0; index < sections.length; index += 1)sections[index].name = $6992e0dc3956a534$var$sectionName(bytes, table, nameOffsets[index]);
+    return sections;
+}
+/**
+ * Section name from the section-header string table.
+ * @param {Uint8Array} bytes ELF bytes.
+ * @param {Section | undefined} table `.shstrtab` section.
+ * @param {number} nameOffset Offset of the name inside the string table.
+ * @returns {string} The name, or empty when the table does not cover it.
+ */ function $6992e0dc3956a534$var$sectionName(bytes, table, nameOffset) {
+    if (!table || table.size <= 0 || nameOffset < 0 || nameOffset >= table.size) return "";
+    const start = table.offset + nameOffset;
+    if (start < table.offset || start >= table.offset + table.size) return "";
+    return $6992e0dc3956a534$var$readCString(bytes, start);
 }
 /**
  * Read a NUL-terminated ASCII string. Non-ASCII bytes stop the string.
@@ -1208,6 +1275,615 @@ class $fbf1986ca065a802$export$1361cef77c86af7d {
     }
 }
 
+
+
+
+const $fa70ade75aa99f01$var$encoder = new TextEncoder();
+const $fa70ade75aa99f01$var$EMPTY = new Uint8Array(0);
+const $fa70ade75aa99f01$var$SPACE = Uint8Array.of(0x20);
+const $fa70ade75aa99f01$var$LEVELS = [
+    "",
+    "E",
+    "W",
+    "I",
+    "D",
+    "V"
+];
+const $fa70ade75aa99f01$var$BYTES_PER_LINE = 16;
+const $fa70ade75aa99f01$var$MIN_FRAME = 15;
+const $fa70ade75aa99f01$var$C_FORMAT = /%%|%(?<flags>[-+0# ]*)?(?<width>\*|\d+)?(?:\.(?<precision>\*|\d+))?(?<length>hh|ll|h|l|z|j|t|L)?(?<specifier>[diuoxXfFeEgGaAcsp])/g;
+class $fa70ade75aa99f01$export$b018766c47d7eb6c {
+    /**
+     * @param {ElfData[]} elves Application ELF first. A `bootloader.elf` name supplies bootloader frames.
+     */ constructor(elves){
+        this.elves = elves;
+        this.pending = $fa70ade75aa99f01$var$EMPTY;
+    }
+    /**
+     * Drop a frame that was split by a disconnect.
+     * @returns {void}
+     */ reset() {
+        this.pending = $fa70ade75aa99f01$var$EMPTY;
+    }
+    /**
+     * Decode one serial chunk.
+     * @param {Uint8Array} chunk Raw bytes from the port.
+     * @returns {Uint8Array} Plain text and formatted log lines. Empty when the chunk is only a partial frame.
+     */ push(chunk) {
+        const data = this.pending.length === 0 ? chunk : $fa70ade75aa99f01$var$joinBytes([
+            this.pending,
+            chunk
+        ]);
+        const scanned = $fa70ade75aa99f01$var$findFrames(data);
+        this.pending = scanned.remaining.length === 0 ? $fa70ade75aa99f01$var$EMPTY : scanned.remaining.slice();
+        const parts = [];
+        for (const piece of scanned.pieces){
+            if (!piece.frame) {
+                parts.push(piece.bytes);
+                continue;
+            }
+            try {
+                parts.push(...$fa70ade75aa99f01$var$decodeFrame(piece.bytes, this.elves));
+            } catch  {
+            // The CRC matched, but the payload was shorter than its format string.
+            }
+        }
+        return $fa70ade75aa99f01$var$joinBytes(parts);
+    }
+}
+function $fa70ade75aa99f01$export$97177c3f756cd8a4(data) {
+    let crc = 0;
+    for (const byte of data){
+        crc ^= byte;
+        for(let bit = 0; bit < 8; bit += 1)crc = crc & 0x80 ? (crc << 1 ^ 0x07) & 0xff : crc << 1 & 0xff;
+    }
+    return crc;
+}
+/**
+ * Scan a buffer the way esp-idf-monitor does: hold a plausible partial frame, and skip one byte after a bad CRC.
+ * @param {Uint8Array} data Bytes accumulated so far.
+ * @returns {Scan} Complete frames, the unfinished tail, and the text in between.
+ */ function $fa70ade75aa99f01$var$findFrames(data) {
+    const pieces = [];
+    let index = 0;
+    let after = 0;
+    let partial = null;
+    const leak = (end)=>{
+        if (end > after) pieces.push({
+            bytes: data.subarray(after, end),
+            frame: false
+        });
+    };
+    while(index < data.length){
+        if (data.length - index < $fa70ade75aa99f01$var$MIN_FRAME) break;
+        if (data[index] === 0x01 || data[index] === 0x02) {
+            const start = index;
+            try {
+                const control = $fa70ade75aa99f01$var$readControl(data, start + 1);
+                if (control.pkgLen > data.length - index) {
+                    if ($fa70ade75aa99f01$var$plausible(control)) {
+                        partial = start;
+                        break;
+                    }
+                    index += 1;
+                    continue;
+                }
+                const frame = data.subarray(start, start + control.pkgLen);
+                if (control.pkgLen !== 0 && $fa70ade75aa99f01$export$97177c3f756cd8a4(frame) === 0) {
+                    leak(start);
+                    pieces.push({
+                        bytes: frame,
+                        frame: true
+                    });
+                    after = start + control.pkgLen;
+                    index += control.pkgLen - 1;
+                } else {
+                    index += 1;
+                    continue;
+                }
+            } catch  {
+                index += 1;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    let remaining = $fa70ade75aa99f01$var$EMPTY;
+    if (partial !== null) {
+        leak(partial);
+        remaining = data.subarray(partial);
+    } else if (index < data.length && (data[index] === 0x01 || data[index] === 0x02)) {
+        leak(index);
+        remaining = data.subarray(index);
+    } else leak(data.length);
+    return {
+        pieces: pieces,
+        remaining: remaining
+    };
+}
+/**
+ * @param {Uint8Array} data Buffer.
+ * @param {number} offset Index of the control word.
+ * @returns {ControlWord} Length, level, timestamp width, and version.
+ */ function $fa70ade75aa99f01$var$readControl(data, offset) {
+    $fa70ade75aa99f01$var$need(data, offset, 2);
+    const word = $fa70ade75aa99f01$var$view(data).getUint16(offset, false);
+    return {
+        pkgLen: word & 0x3ff,
+        level: word >> 10 & 0x7,
+        time64: (word >> 13 & 0x1) === 1,
+        version: word >> 14 & 0x3
+    };
+}
+/**
+ * A short tail is a real frame only when the header could belong to log version 0.
+ * @param {ControlWord} control Parsed header.
+ * @returns {boolean} True when the scanner should wait for more bytes.
+ */ function $fa70ade75aa99f01$var$plausible(control) {
+    return control.level >= 1 && control.level <= 5 && control.version === 0 && control.pkgLen >= $fa70ade75aa99f01$var$MIN_FRAME;
+}
+/**
+ * @param {Uint8Array} frame One CRC-checked frame.
+ * @param {ElfData[]} elves Images supplied to the decoder.
+ * @returns {Uint8Array[]} Encoded log lines.
+ */ function $fa70ade75aa99f01$var$decodeFrame(frame, elves) {
+    const message = $fa70ade75aa99f01$var$parseMessage(frame, $fa70ade75aa99f01$var$elfFor(elves, frame[0]));
+    return message.buffer ? $fa70ade75aa99f01$var$formatBuffer(message) : [
+        $fa70ade75aa99f01$var$formatMessage(message)
+    ];
+}
+/**
+ * `0x01` is the bootloader image. `0x02` is the first application image.
+ * @param {ElfData[]} elves Indexed ELFs.
+ * @param {number} kind Frame type byte.
+ * @returns {ElfData | null} The image that holds this frame's format string.
+ */ function $fa70ade75aa99f01$var$elfFor(elves, kind) {
+    var _a, _b;
+    if (kind === 0x01) return (_a = elves.find((elf)=>elf.name.endsWith("bootloader.elf"))) !== null && _a !== void 0 ? _a : null;
+    if (kind === 0x02) return (_b = elves[0]) !== null && _b !== void 0 ? _b : null;
+    return null;
+}
+/**
+ * @param {Uint8Array} frame CRC-checked frame.
+ * @param {ElfData | null} elf Image used to resolve addresses.
+ * @returns {Parsed} Level, timestamp, tag, format, and arguments.
+ */ function $fa70ade75aa99f01$var$parseMessage(frame, elf) {
+    const control = $fa70ade75aa99f01$var$readControl(frame, 1);
+    let cursor = 3;
+    const formatField = $fa70ade75aa99f01$var$readField(elf, frame, cursor);
+    cursor += formatField.consumed;
+    const format = $fa70ade75aa99f01$var$bytesToText(formatField.bytes);
+    const buffer = $fa70ade75aa99f01$var$bufferKind(format);
+    const tagField = $fa70ade75aa99f01$var$readField(elf, frame, cursor);
+    cursor += tagField.consumed;
+    const tag = $fa70ade75aa99f01$var$bytesToText(tagField.bytes);
+    const timeBytes = control.time64 ? 8 : 4;
+    $fa70ade75aa99f01$var$need(frame, cursor, timeBytes);
+    const timestamp = control.time64 ? $fa70ade75aa99f01$var$view(frame).getBigUint64(cursor, false) : $fa70ade75aa99f01$var$view(frame).getUint32(cursor, false);
+    cursor += timeBytes;
+    return {
+        level: control.level,
+        timestamp: timestamp,
+        tag: tag,
+        format: format,
+        args: $fa70ade75aa99f01$var$readArguments(format, frame.subarray(cursor), elf, buffer),
+        buffer: buffer
+    };
+}
+/**
+ * @param {string} format Format string from the frame.
+ * @returns {BufferKind | null} Which buffer printer to use, or null for an ordinary message.
+ */ function $fa70ade75aa99f01$var$bufferKind(format) {
+    if (format.startsWith("__ESP_BUFFER_HEXDUMP_FORMAT__")) return "hexdump";
+    if (format.startsWith("__ESP_BUFFER_HEX_FORMAT__")) return "hex";
+    if (format.startsWith("__ESP_BUFFER_CHAR_FORMAT__")) return "char";
+    return null;
+}
+/**
+ * @param {string} format C format string.
+ * @param {Uint8Array} raw Argument bytes, including the trailing CRC.
+ * @param {ElfData | null} elf Image used for address-backed strings.
+ * @param {BufferKind | null} buffer Set when the format is a buffer sentinel.
+ * @returns {LogValue[]} Values in format-string order. A short payload stops early.
+ */ function $fa70ade75aa99f01$var$readArguments(format, raw, elf, buffer) {
+    var _a, _b, _c, _d;
+    const args = [];
+    let cursor = 0;
+    for (const match of format.matchAll($fa70ade75aa99f01$var$C_FORMAT)){
+        if (match[0] === "%%") continue;
+        const specifier = (_b = (_a = match.groups) === null || _a === void 0 ? void 0 : _a.specifier) !== null && _b !== void 0 ? _b : "";
+        try {
+            if (specifier === "s") {
+                const previous = args[args.length - 1];
+                const explicit = buffer && typeof previous === "number" && previous >= 0 ? previous : undefined;
+                const field = $fa70ade75aa99f01$var$readField(elf, raw, cursor, explicit);
+                cursor += field.consumed;
+                args.push(buffer ? field.bytes : $fa70ade75aa99f01$var$bytesToText(field.bytes));
+            } else if ("fFeEgGaA".includes(specifier)) {
+                $fa70ade75aa99f01$var$need(raw, cursor, 8);
+                args.push($fa70ade75aa99f01$var$view(raw).getFloat64(cursor, false));
+                cursor += 8;
+            } else if ("diouxX".includes(specifier)) {
+                const read = $fa70ade75aa99f01$var$readInteger(raw, cursor, (_d = (_c = match.groups) === null || _c === void 0 ? void 0 : _c.length) !== null && _d !== void 0 ? _d : "", "di".includes(specifier));
+                cursor += read.size;
+                args.push(read.value);
+            } else if (specifier === "p") {
+                $fa70ade75aa99f01$var$need(raw, cursor, 4);
+                args.push($fa70ade75aa99f01$var$view(raw).getUint32(cursor, false));
+                cursor += 4;
+            } else if (specifier === "c") {
+                $fa70ade75aa99f01$var$need(raw, cursor, 4);
+                args.push(String.fromCharCode(raw[cursor + 3]));
+                cursor += 4;
+            } else {
+                $fa70ade75aa99f01$var$need(raw, cursor, 4);
+                args.push($fa70ade75aa99f01$var$view(raw).getInt32(cursor, false));
+                cursor += 4;
+            }
+        } catch  {
+            break;
+        }
+    }
+    return args;
+}
+/**
+ * Read a format, tag, or `%s` argument. Embedded strings win over ELF addresses.
+ * @param {ElfData | null} elf Image used when the field is an address.
+ * @param {Uint8Array} raw Payload.
+ * @param {number} offset Start of the field.
+ * @param {number} [length] Byte count for a buffer stored in the ELF. Embedded data carries its own length.
+ * @returns {{ bytes: Uint8Array, consumed: number }} Field bytes and how far the cursor moves.
+ */ function $fa70ade75aa99f01$var$readField(elf, raw, offset, length) {
+    if ($fa70ade75aa99f01$var$isEmbedded(raw, offset)) return $fa70ade75aa99f01$var$readEmbedded(raw, offset);
+    $fa70ade75aa99f01$var$need(raw, offset, 4);
+    const addr = $fa70ade75aa99f01$var$view(raw).getUint32(offset, false);
+    const found = elf ? (0, $6992e0dc3956a534$export$5d02416da374ec0d)(elf, addr, length) : null;
+    return {
+        bytes: found !== null && found !== void 0 ? found : $fa70ade75aa99f01$var$SPACE,
+        consumed: 4
+    };
+}
+/**
+ * The top six bits of an embedded string are 0xFC. The check looks at a big-endian uint32, so four bytes are required.
+ * @param {Uint8Array} raw Payload.
+ * @param {number} offset Start of the field.
+ * @returns {boolean} True when the field is an embedded string.
+ */ function $fa70ade75aa99f01$var$isEmbedded(raw, offset) {
+    if (offset + 4 > raw.length) return false;
+    // `>>>` keeps the top bits unsigned. A signed `&` would not compare equal to 0xFC000000.
+    return $fa70ade75aa99f01$var$view(raw).getUint32(offset, false) >>> 26 === 0x3f;
+}
+/**
+ * Embedded layout: int16 length `1 - len`, then the bytes.
+ * @param {Uint8Array} raw Payload.
+ * @param {number} offset Start of the field.
+ * @returns {{ bytes: Uint8Array, consumed: number }} The string bytes and the size including the length prefix.
+ */ function $fa70ade75aa99f01$var$readEmbedded(raw, offset) {
+    $fa70ade75aa99f01$var$need(raw, offset, 2);
+    const length = 1 - $fa70ade75aa99f01$var$view(raw).getInt16(offset, false);
+    if (length < 0) throw new RangeError("invalid embedded string");
+    $fa70ade75aa99f01$var$need(raw, offset + 2, length);
+    return {
+        bytes: raw.subarray(offset + 2, offset + 2 + length),
+        consumed: 2 + length
+    };
+}
+/**
+ * @param {Uint8Array} raw Payload.
+ * @param {number} offset Start.
+ * @param {string} length C length modifier.
+ * @param {boolean} signed True for `%d` and `%i`.
+ * @returns {{ value: number | bigint, size: number }} The integer and the bytes consumed, including 32-bit padding.
+ */ function $fa70ade75aa99f01$var$readInteger(raw, offset, length, signed) {
+    const data = $fa70ade75aa99f01$var$view(raw);
+    if (length === "ll") {
+        $fa70ade75aa99f01$var$need(raw, offset, 8);
+        return {
+            value: signed ? data.getBigInt64(offset, false) : data.getBigUint64(offset, false),
+            size: 8
+        };
+    }
+    let pad = 0;
+    let width = 4;
+    if (length === "h") {
+        pad = 2;
+        width = 2;
+    } else if (length === "hh") {
+        pad = 3;
+        width = 1;
+    }
+    $fa70ade75aa99f01$var$need(raw, offset, pad + width);
+    const at = offset + pad;
+    let value;
+    if (width === 1) value = signed ? data.getInt8(at) : data.getUint8(at);
+    else if (width === 2) value = signed ? data.getInt16(at, false) : data.getUint16(at, false);
+    else value = signed ? data.getInt32(at, false) : data.getUint32(at, false);
+    return {
+        value: value,
+        size: pad + width
+    };
+}
+/**
+ * @param {Parsed} message Decoded frame.
+ * @returns {Uint8Array} One `I (123) tag: text` line, including the newline.
+ */ function $fa70ade75aa99f01$var$formatMessage(message) {
+    const level = $fa70ade75aa99f01$var$LEVELS[message.level];
+    if (!level) throw new RangeError("invalid binary log level");
+    let text = message.format;
+    try {
+        text = $fa70ade75aa99f01$var$cFormat(message.format, message.args);
+    } catch  {
+        text = message.format;
+    }
+    return $fa70ade75aa99f01$var$encoder.encode(`${level} (${message.timestamp}) ${message.tag}: ${text}\n`);
+}
+/**
+ * Print a hex, character, or hexdump buffer as 16-byte lines.
+ * @param {Parsed} message Buffer frame. Arguments are length, bytes, and address.
+ * @returns {Uint8Array[]} One encoded line per row. Empty when the length is 0.
+ */ function $fa70ade75aa99f01$var$formatBuffer(message) {
+    const length = message.args[0];
+    const buffer = message.args[1];
+    const address = message.args[2];
+    if (typeof length !== "number" || !(buffer instanceof Uint8Array) || typeof address !== "number" && typeof address !== "bigint") return [
+        $fa70ade75aa99f01$var$formatMessage(message)
+    ];
+    const lines = [];
+    let offset = 0;
+    let addr = typeof address === "bigint" ? address : BigInt(address >>> 0);
+    let remaining = length;
+    while(remaining > 0){
+        const take = Math.min($fa70ade75aa99f01$var$BYTES_PER_LINE, remaining);
+        const slice = buffer.subarray(offset, Math.min(buffer.length, offset + take));
+        lines.push($fa70ade75aa99f01$var$formatMessage({
+            ...message,
+            format: $fa70ade75aa99f01$var$bufferLine(message.buffer, slice, addr),
+            args: [],
+            buffer: null
+        }));
+        offset += take;
+        remaining -= take;
+        addr += BigInt(take);
+    }
+    return lines;
+}
+/**
+ * @param {BufferKind | null} kind Buffer printer.
+ * @param {Uint8Array} slice Up to 16 bytes.
+ * @param {bigint} addr Address of this row. Used by the hexdump printer.
+ * @returns {string} The row text, without the log prefix.
+ */ function $fa70ade75aa99f01$var$bufferLine(kind, slice, addr) {
+    if (kind === "char") return [
+        ...slice
+    ].map((byte)=>byte >= 32 && byte < 127 ? String.fromCharCode(byte) : "").join("");
+    const hex = [
+        ...slice
+    ].map((byte)=>byte.toString(16).padStart(2, "0")).join(" ");
+    if (kind === "hexdump") {
+        const split = `${hex.slice(0, 24)} ${hex.slice(24)}`;
+        const padded = split.length >= 48 ? split : split + " ".repeat(48 - split.length);
+        const chars = [
+            ...slice
+        ].map((byte)=>byte >= 32 && byte < 127 ? String.fromCharCode(byte) : ".").join("");
+        return `0x${addr.toString(16).padStart(8, "0")} ${padded} |${chars}|`;
+    }
+    return hex;
+}
+/**
+ * Format a C printf string. `%%` is a literal percent. A missing argument throws.
+ * @param {string} fmt Format string.
+ * @param {LogValue[]} args Arguments already unpacked from the frame.
+ * @returns {string} The formatted text.
+ */ function $fa70ade75aa99f01$var$cFormat(fmt, args) {
+    var _a;
+    let out = "";
+    let cursor = 0;
+    let argIndex = 0;
+    for (const match of fmt.matchAll($fa70ade75aa99f01$var$C_FORMAT)){
+        const at = (_a = match.index) !== null && _a !== void 0 ? _a : 0;
+        out += fmt.slice(cursor, at);
+        if (match[0] === "%%") out += "%";
+        else {
+            const value = args[argIndex];
+            argIndex += 1;
+            if (value === undefined || value instanceof Uint8Array) throw new RangeError("missing format argument");
+            out += $fa70ade75aa99f01$var$formatArgument(match, value);
+        }
+        cursor = at + match[0].length;
+    }
+    return out + fmt.slice(cursor);
+}
+/**
+ * @param {RegExpMatchArray} match One conversion specification.
+ * @param {number | bigint | string} value Argument for that specification.
+ * @returns {string} The formatted argument.
+ */ function $fa70ade75aa99f01$var$formatArgument(match, value) {
+    var _a, _b, _c, _d, _e, _f, _g, _h;
+    const flags = (_b = (_a = match.groups) === null || _a === void 0 ? void 0 : _a.flags) !== null && _b !== void 0 ? _b : "";
+    const widthText = (_d = (_c = match.groups) === null || _c === void 0 ? void 0 : _c.width) !== null && _d !== void 0 ? _d : "";
+    const precisionText = (_f = (_e = match.groups) === null || _e === void 0 ? void 0 : _e.precision) !== null && _f !== void 0 ? _f : "";
+    const specifier = (_h = (_g = match.groups) === null || _g === void 0 ? void 0 : _g.specifier) !== null && _h !== void 0 ? _h : "d";
+    const alignLeft = flags.includes("-");
+    let width = widthText && widthText !== "*" ? Number(widthText) : 0;
+    const precision = precisionText && precisionText !== "*" ? Number(precisionText) : null;
+    if ("fFeEgGaA".includes(specifier)) {
+        const numeric = typeof value === "number" ? value : Number(value);
+        let text = $fa70ade75aa99f01$var$formatFloat(numeric, specifier, precision);
+        if (numeric > 0 || numeric === 0 && !Object.is(numeric, -0)) {
+            if (flags.includes("+")) text = `+${text}`;
+            else if (flags.includes(" ")) text = ` ${text}`;
+        }
+        return $fa70ade75aa99f01$var$padField(text, width, alignLeft, flags.includes("0"));
+    }
+    if (specifier === "s" || specifier === "c") {
+        const text = precision === null ? String(value) : String(value).slice(0, precision);
+        return $fa70ade75aa99f01$var$padField(text, width, alignLeft, false);
+    }
+    let zero = flags.includes("0");
+    if (precision !== null && "diouxX".includes(specifier)) {
+        width = precision;
+        zero = true;
+    }
+    const type = specifier === "p" || "diu".includes(specifier) ? specifier === "p" ? "x" : "d" : specifier;
+    return $fa70ade75aa99f01$var$formatInteger($fa70ade75aa99f01$var$toBigInt(value), type, {
+        width: width,
+        zero: zero,
+        alignLeft: alignLeft,
+        signPlus: flags.includes("+"),
+        signSpace: flags.includes(" "),
+        alt: flags.includes("#") || specifier === "p"
+    });
+}
+/**
+ * @param {number | bigint | string} value Argument.
+ * @returns {bigint} Integer value. A fractional number is truncated toward zero.
+ */ function $fa70ade75aa99f01$var$toBigInt(value) {
+    if (typeof value === "bigint") return value;
+    if (typeof value === "number") return BigInt(Math.trunc(value));
+    return BigInt(value);
+}
+/**
+ * @param {number} value Floating argument.
+ * @param {string} specifier `f`, `e`, `g`, `a`, or the uppercase form.
+ * @param {number | null} precision Precision, or null for the C default of 6.
+ * @returns {string} The number as text.
+ */ function $fa70ade75aa99f01$var$formatFloat(value, specifier, precision) {
+    if (!Number.isFinite(value)) return String(value);
+    const prec = precision !== null && precision !== void 0 ? precision : 6;
+    const lower = specifier.toLowerCase();
+    const upper = specifier !== lower;
+    if (lower === "f") {
+        const text = value.toFixed(prec);
+        return upper ? text.toUpperCase() : text;
+    }
+    if (lower === "e") return $fa70ade75aa99f01$var$withExponent(value.toExponential(prec), upper);
+    if (lower === "g") return $fa70ade75aa99f01$var$formatGeneral(value, prec, upper);
+    return $fa70ade75aa99f01$var$formatHexFloat(value, upper);
+}
+/**
+ * `%g`: significant digits, fixed or scientific, with trailing zeros removed.
+ * @param {number} value Floating argument.
+ * @param {number} precision Significant digits.
+ * @param {boolean} upper True for `%G`.
+ * @returns {string} The shorter form.
+ */ function $fa70ade75aa99f01$var$formatGeneral(value, precision, upper) {
+    if (value === 0) return "0";
+    const prec = Math.max(precision, 1);
+    const exp = Math.floor(Math.log10(Math.abs(value)));
+    if (exp < -4 || exp >= prec) return $fa70ade75aa99f01$var$withExponent(value.toExponential(prec - 1), upper);
+    let text = value.toFixed(Math.max(prec - exp - 1, 0));
+    if (text.includes(".")) text = text.replace(/0+$/, "").replace(/\.$/, "");
+    return upper ? text.toUpperCase() : text;
+}
+/**
+ * Pad a scientific exponent to two digits, matching C printf.
+ * @param {string} text JavaScript exponential form.
+ * @param {boolean} upper True for `E`.
+ * @returns {string} Text with a two-digit exponent.
+ */ function $fa70ade75aa99f01$var$withExponent(text, upper) {
+    const rendered = upper ? text.toUpperCase() : text;
+    return rendered.replace(/e([+-])(\d+)$/i, (_all, sign, digits)=>{
+        return `${upper ? "E" : "e"}${sign}${digits.padStart(2, "0")}`;
+    });
+}
+/**
+ * `%a` form `0x1.8p+0`.
+ * @param {number} value Floating argument.
+ * @param {boolean} upper True for `%A`.
+ * @returns {string} Hexadecimal floating text.
+ */ function $fa70ade75aa99f01$var$formatHexFloat(value, upper) {
+    const sign = value < 0 || Object.is(value, -0) ? "-" : "";
+    const prefix = upper ? "0X" : "0x";
+    const marker = upper ? "P" : "p";
+    if (value === 0) return `${sign}${prefix}0${marker}+0`;
+    const bits = new DataView(new ArrayBuffer(8));
+    bits.setFloat64(0, Math.abs(value), false);
+    const hi = bits.getUint32(0, false);
+    const lo = bits.getUint32(4, false);
+    const biased = hi >> 20 & 0x7ff;
+    if (biased === 0x7ff) return String(value);
+    const exp = biased === 0 ? -1022 : biased - 1023;
+    const fraction = ((hi & 0xfffff) * 0x100000000 + lo).toString(16).padStart(13, "0").replace(/0+$/, "");
+    const lead = biased === 0 ? "0" : "1";
+    const body = fraction.length > 0 ? `${lead}.${fraction}` : lead;
+    return `${sign}${prefix}${body}${marker}${exp >= 0 ? "+" : ""}${exp}`;
+}
+/**
+ * @param {bigint} value Integer argument.
+ * @param {string} type `d`, `o`, `x`, or `X`.
+ * @param {IntegerFormat} options Width, padding, sign, and the C alternate form.
+ * @returns {string} The formatted integer.
+ */ function $fa70ade75aa99f01$var$formatInteger(value, type, options) {
+    const negative = value < BigInt(0);
+    const magnitude = negative ? -value : value;
+    const base = type === "o" ? 8 : type === "x" || type === "X" ? 16 : 10;
+    let digits = magnitude.toString(base);
+    if (type === "X") digits = digits.toUpperCase();
+    if (type === "o" && options.alt) digits = `0${digits}`;
+    let prefix = "";
+    if (options.alt && type === "x") prefix = "0x";
+    else if (options.alt && type === "X") prefix = "0X";
+    let sign = "";
+    if (negative) sign = "-";
+    else if (options.signPlus) sign = "+";
+    else if (options.signSpace) sign = " ";
+    if (options.zero && !options.alignLeft && options.width > sign.length + prefix.length + digits.length) digits = "0".repeat(options.width - sign.length - prefix.length - digits.length) + digits;
+    const width = options.zero && !options.alignLeft ? 0 : options.width;
+    return $fa70ade75aa99f01$var$padField(sign + prefix + digits, width, options.alignLeft, false);
+}
+/**
+ * @param {string} text Text to pad.
+ * @param {number} width Minimum width. Zero means none.
+ * @param {boolean} alignLeft Pad on the right.
+ * @param {boolean} zero Pad with zeros after a leading sign.
+ * @returns {string} Padded text.
+ */ function $fa70ade75aa99f01$var$padField(text, width, alignLeft, zero) {
+    if (width <= text.length) return text;
+    const extra = width - text.length;
+    if (alignLeft) return text + " ".repeat(extra);
+    if (zero) {
+        const sign = text[0] === "-" || text[0] === "+" || text[0] === " " ? text[0] : "";
+        return sign + "0".repeat(extra) + (sign ? text.slice(1) : text);
+    }
+    return " ".repeat(extra) + text;
+}
+/**
+ * @param {Uint8Array} data Payload.
+ * @returns {string} UTF-8 text with trailing NULs removed.
+ */ function $fa70ade75aa99f01$var$bytesToText(data) {
+    return new TextDecoder("utf-8").decode(data).replace(/\0+$/, "");
+}
+/**
+ * @param {Uint8Array} data Payload.
+ * @param {number} offset Start index.
+ * @param {number} size Bytes required.
+ * @returns {void}
+ */ function $fa70ade75aa99f01$var$need(data, offset, size) {
+    if (offset < 0 || size < 0 || offset + size > data.length) throw new RangeError("truncated binary log");
+}
+/**
+ * @param {Uint8Array} data Payload.
+ * @returns {DataView} A view of those bytes.
+ */ function $fa70ade75aa99f01$var$view(data) {
+    return new DataView(data.buffer, data.byteOffset, data.byteLength);
+}
+/**
+ * @param {Uint8Array[]} parts Chunks, in order. Empty chunks are skipped.
+ * @returns {Uint8Array} One buffer, or the only chunk when there is nothing to join.
+ */ function $fa70ade75aa99f01$var$joinBytes(parts) {
+    const present = parts.filter((part)=>part.length > 0);
+    if (present.length === 0) return $fa70ade75aa99f01$var$EMPTY;
+    if (present.length === 1) return present[0];
+    let length = 0;
+    for (const part of present)length += part.length;
+    const out = new Uint8Array(length);
+    let offset = 0;
+    for (const part of present){
+        out.set(part, offset);
+        offset += part.length;
+    }
+    return out;
+}
 
 
 const $fb1facad86c86ec6$var$AUTO_COLOR = /^(I|W|E) \([\d:. -]+\)/;
@@ -1755,6 +2431,7 @@ class $43aed50567359e70$export$994cc3c82a007a0 {
         this.logCapture = null;
         this.digests = [];
         this.decoder = null;
+        this.binlog = null;
         this.keySubscription = null;
         this.writeQueue = Promise.resolve();
         this.lookback = [];
@@ -2015,17 +2692,24 @@ class $43aed50567359e70$export$994cc3c82a007a0 {
      */ async loadImages() {
         var _a;
         const loaded = [];
-        for (const file of this.elfFiles)loaded.push(await (0, $6992e0dc3956a534$export$cb034a18878e2a2f)(file.name, file.data, false));
+        const indexed = [];
+        for (const file of this.elfFiles){
+            const bytes = (0, $6992e0dc3956a534$export$5002bf0f162fa76a)(file.data);
+            loaded.push(await (0, $6992e0dc3956a534$export$cb034a18878e2a2f)(file.name, bytes, false));
+            indexed.push((0, $6992e0dc3956a534$export$62b1525f0bfe11af)(file.name, bytes));
+        }
         if (this.romElf) loaded.push(await (0, $6992e0dc3956a534$export$cb034a18878e2a2f)("rom.elf", this.romElf, true));
         this.digests = loaded.map((elf)=>elf.sha256);
         this.decoder = new (0, $3a995f8f333ef543$export$760ec62712ebcab)(loaded);
         this.progName = (_a = loaded.find((elf)=>!elf.rom)) === null || _a === void 0 ? void 0 : _a.name;
+        this.binlog = indexed.length > 0 ? new (0, $fa70ade75aa99f01$export$b018766c47d7eb6c)(indexed) : null;
     }
     /**
      * Read until stop, gdb pause, or a cold-open failure.
      * @param {boolean} greet True for the initial open, which may reset the chip.
      * @returns {Promise<void>} Resolves when this loop stops reading.
      */ async readLoop(greet) {
+        var _a;
         if (greet) this.resetReady();
         let first = greet;
         while(!this.stopRequested && !this.paused){
@@ -2043,10 +2727,14 @@ class $43aed50567359e70$export$994cc3c82a007a0 {
                 if (!this.port.readable) throw new Error("Port has no readable stream");
                 reader = this.port.readable.getReader();
                 this.reader = reader;
+                (_a = this.binlog) === null || _a === void 0 || _a.reset();
                 while(!this.stopRequested && !this.paused){
                     const { value: value, done: done } = await reader.read();
                     if (done) throw new Error("device disconnected");
-                    if (value && value.byteLength > 0) this.lines.push(value);
+                    if (value && value.byteLength > 0) {
+                        const decoded = this.binlog ? this.binlog.push(value) : value;
+                        if (decoded.byteLength > 0) this.lines.push(decoded);
+                    }
                 }
             } catch (error) {
                 this.releaseReader(reader);
@@ -3012,4 +3700,4 @@ function $382e02c9bbd5d50b$var$required(id) {
 }
 
 
-//# sourceMappingURL=typescript.20754f24.js.map
+//# sourceMappingURL=typescript.9b74ca01.js.map
