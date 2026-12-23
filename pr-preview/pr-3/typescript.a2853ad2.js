@@ -7749,6 +7749,9 @@ class $43aed50567359e70$export$994cc3c82a007a0 {
             this.state = "idle";
             throw error;
         }
+        if (this.elfFiles.length === 0) this.events.emit("elf-missing", {
+            message: "No application ELF is loaded. Address decode and unwind cannot run."
+        });
         this.keySubscription = this.terminal.onData((data)=>this.onTerminalData(data));
         if (this.saveLog && this.logCapture === null) this.toggleLog();
         this.loopPromise = this.readLoop(true);
@@ -8873,6 +8876,7 @@ $382e02c9bbd5d50b$var$updateButtons();
     });
     current.on("address", (payload)=>$382e02c9bbd5d50b$var$log("address", payload));
     current.on("elf-sha256", (payload)=>$382e02c9bbd5d50b$var$log("elf-sha256", payload));
+    current.on("elf-missing", (payload)=>$382e02c9bbd5d50b$var$log("elf-missing", payload));
     current.on("panic", (payload)=>$382e02c9bbd5d50b$var$log("panic", payload));
     current.on("crash-report", (payload)=>$382e02c9bbd5d50b$var$log("crash-report", payload.text));
     current.on("coredump", (payload)=>$382e02c9bbd5d50b$var$log("coredump", {
@@ -9011,4 +9015,4 @@ function $382e02c9bbd5d50b$var$required(id) {
 }
 
 
-//# sourceMappingURL=typescript.6e452a70.js.map
+//# sourceMappingURL=typescript.a2853ad2.js.map
