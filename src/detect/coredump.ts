@@ -1,17 +1,22 @@
 const START = "================= CORE DUMP START =================";
 const END = "================= CORE DUMP END =================";
 const PROMPT = "Press Enter to print core dump to UART...";
+/** CSI sequences the UART may wrap around a printed dump line. */
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, "g");
+/** A printed dump line: base64, possibly empty, matching idfweb-panic serial capture. */
+const BASE64_LINE = /^[A-Za-z0-9+/]*={0,2}$/;
 
 /** What a core-dump line asked the monitor to do. */
 export type CoredumpStep =
   | { kind: "prompt" }
   | { kind: "start" }
   | { kind: "body"; progress?: number }
-  | { kind: "end"; base64: string };
+  | { kind: "end"; base64: string; lines: string[] };
 
 /**
  * UART core-dump state machine. The body is kept in memory and returned as base64
- * with the line breaks removed.
+ * with the line breaks removed. A line that cannot be base64, such as the boot
+ * message after a reset in the middle of the dump, ends the capture unread.
  */
 export class CoredumpDetector {
   /** True while the body is being captured. The line buffer must not flush a partial line. */
@@ -39,11 +44,18 @@ export class CoredumpDetector {
     }
     if (line.includes(END)) {
       this.active = false;
-      const base64 = this.body.join("");
+      const lines = this.body;
+      const base64 = lines.join("");
       this.body = [];
-      return { kind: "end", base64 };
+      return { kind: "end", base64, lines };
     }
-    this.body.push(line.trim());
+    const text = line.replace(ANSI, "").trim();
+    if (!BASE64_LINE.test(text)) {
+      this.active = false;
+      this.body = [];
+      return null;
+    }
+    this.body.push(text);
     const bytes = this.body.join("").length;
     let progress: number | undefined;
     if (bytes >= this.announced + 1024) {

@@ -53,13 +53,19 @@ await monitor.start();
 
 Ctrl+] exits. Ctrl+T opens the menu (reset, bootloader, flash, output, timestamps, log capture, help). Ctrl+C is sent to the chip and does not exit.
 
-`reset()`, `bootloader()`, `send(text)`, `expect(pattern, timeoutSeconds)`, and `sleep(seconds)` are the command-stream equivalents of the Python tool.
+`reset()`, `bootloader()`, `flash()`, `appFlash()`, `flashAll()`, `send(text)`, `expect(pattern, timeoutSeconds)`, and `sleep(seconds)` are the command-stream equivalents of the Python tool. `flash()`, `appFlash()`, and `flashAll()` emit the same `flash` event as the menu. `revision` selects the ESP32 bootloader delays: revision 0 uses 1300 ms and 450 ms, revision 100 and later use 100 ms and 50 ms. `saveLog` starts the in-memory capture when `start()` runs.
 
 ## What the library does not do
 
-It does not launch `gdb`, `addr2line`, `idf.py`, or `espefuse`. 
+It does not launch `gdb`, `addr2line`, `idf.py`, or `espefuse`. Decoding runs in the page process from the loaded ELF.
 
-Address decoration uses the ELF symbol table and the DWARF line table in the application ELF, so a program counter prints as a function, source file, and line. A ROM address is labeled `ROM`. Inlined calls, C++ demangling, and a human-readable core dump are left to the page or a later decoder that implements `AddressDecoder`.
+Address decoration uses the ELF symbol table, the DWARF line table, and DWARF inline frames, so a program counter prints as a function, source file, and line. An inlined call also prints each caller as `(inlined by)`. C++ names are demangled. A ROM address prints as `func in ROM`. `SHF_COMPRESSED` DWARF sections are inflated with zlib. Unwind reads `.debug_frame`, and `.eh_frame` when `.debug_frame` is missing.
+
+A RISC-V panic dump is unwound from the captured registers and stack when `decodePanic` is `backtrace`. Each loaded application ELF is tried until `MEPC` lands in one of them. The hex stack is shown when unwind cannot run.
+
+A UART core dump is parsed in the page. The report prints a skipped-task marker, interrupt context, panic details, uptime, exception cause, a SHA warning when the dump is from a different firmware, crashed-task registers, the thread list, the memory map, and task backtraces. RISC-V tasks unwind from `.debug_frame` or `.eh_frame`. Xtensa tasks unwind from the windowed base-save area. Each task uses the application ELF whose ranges cover that task's PC. When the boot SHA line arrives and no ELF is loaded, the monitor prints that the ELF file was not found.
+
+A panic session emits `crash-report` with a compact `text` block. The page subscribes to `crash-report`. The library does not include an MCP server.
 
 Binary logs (`CONFIG_LOG_MODE_BINARY` and `CONFIG_BOOTLOADER_LOG_MODE_BINARY`) are decoded when an ELF is loaded. Format strings are read from that ELF, including its `.noload` section. A bootloader frame uses the ELF whose name ends with `bootloader.elf`. An application frame uses the first ELF.
 

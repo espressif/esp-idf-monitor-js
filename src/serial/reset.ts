@@ -101,12 +101,14 @@ export async function runCustomReset(control: SignalControl, sequence: string): 
 }
 
 /**
- * Boot delays for the classic sequence. Revision is ignored: esp-idf-monitor always uses the rev-0 row.
+ * Boot delays for the classic sequence.
+ * ESP32 revision 0 uses 1300 ms / 450 ms. ESP32 revision 100 and every other target use 100 ms / 50 ms.
  * @param {string} target Chip name, for example `esp32` or `esp32c3`.
+ * @param {number} [revision] Chip revision. Default 0, matching `idf.py monitor --revision`.
  * @returns {{ enterBootSetMs: number, enterBootUnsetMs: number }} Delays in milliseconds.
  */
-export function classicDelays(target: string): { enterBootSetMs: number; enterBootUnsetMs: number } {
-  if (target.toLowerCase() === "esp32") {
+export function classicDelays(target: string, revision = 0): { enterBootSetMs: number; enterBootUnsetMs: number } {
+  if (target.toLowerCase() === "esp32" && revision < 100) {
     return { enterBootSetMs: 1300, enterBootUnsetMs: 450 };
   }
   return { enterBootSetMs: 100, enterBootUnsetMs: 50 };
@@ -118,6 +120,7 @@ export function classicDelays(target: string): { enterBootSetMs: number; enterBo
  * @param {string} target Chip name.
  * @param {number | undefined} productId USB product id from `getInfo`, when the browser has one.
  * @param {string | undefined} custom Sequence that replaces the built-in trains.
+ * @param {number} [revision] Chip revision used by {@link classicDelays}.
  * @returns {Promise<"bootloader" | "custom" | "invalid">} Which sequence ran.
  */
 export async function enterBootloader(
@@ -125,6 +128,7 @@ export async function enterBootloader(
   target: string,
   productId: number | undefined,
   custom: string | undefined,
+  revision = 0,
 ): Promise<"bootloader" | "custom" | "invalid"> {
   if (custom) {
     const ok = await runCustomReset(control, custom);
@@ -134,7 +138,7 @@ export async function enterBootloader(
     await usbJtagBootloaderReset(control);
     return "bootloader";
   }
-  const delays = classicDelays(target);
+  const delays = classicDelays(target, revision);
   await classicBootloaderReset(control, delays.enterBootSetMs, delays.enterBootUnsetMs);
   return "bootloader";
 }
