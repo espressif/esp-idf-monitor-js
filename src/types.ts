@@ -336,6 +336,11 @@ export interface MonitorEventMap {
   /** The chip printed `ELF file SHA256:`. */
   "elf-sha256": { flashed: string; match: boolean; built?: string };
   /**
+   * {@link IDFMonitor.start} ran with no application ELF.
+   * A ROM ELF alone still counts as missing, because it cannot unwind application frames.
+   */
+  "elf-missing": { message: string };
+  /**
    * A panic session produced a compact crash report.
    * Independent of `decodePanic`. A later `rst:` line may emit the same id again with `reset` filled.
    */

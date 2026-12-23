@@ -232,10 +232,25 @@ test("decodes symbols, reports a ROM hit, and warns on SHA-256 mismatch", async 
 });
 
 test("warns that no ELF is loaded when the SHA line arrives", async () => {
-  const { monitor, port, terminal } = await startMonitor();
+  const port = createFakePort();
+  const terminal = createTerminal();
+  const monitor = new IDFMonitor({
+    port,
+    terminal,
+    noReset: true,
+    flushIntervalMs: 5000,
+    sleep: async () => undefined,
+  });
+  const missing = [];
   const hashes = [];
+  monitor.on("elf-missing", (event) => missing.push(event));
   monitor.on("elf-sha256", (event) => hashes.push(event));
   try {
+    await monitor.start();
+    assert.equal(missing.length, 1);
+    assert.equal(typeof missing[0].message, "string");
+    assert.equal(missing[0].message.length > 0, true);
+    assert.equal(hashes.length, 0);
     port.push(bytes("ELF file SHA256: aabbcc\n"));
     await waitFor(() => hashes.length === 1, "sha line");
     assert.match(terminal.text(), /ELF file not found/);

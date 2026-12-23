@@ -212,6 +212,11 @@ export class IDFMonitor {
       this.state = "idle";
       throw error;
     }
+    if (this.elfFiles.length === 0) {
+      this.events.emit("elf-missing", {
+        message: "No application ELF is loaded. Address decode and unwind cannot run.",
+      });
+    }
     this.keySubscription = this.terminal.onData((data) => this.onTerminalData(data));
     if (this.saveLog && this.logCapture === null) {
       this.toggleLog();

@@ -188,6 +188,7 @@ function wire(current: IDFMonitor): void {
   });
   current.on("address", (payload) => log("address", payload));
   current.on("elf-sha256", (payload) => log("elf-sha256", payload));
+  current.on("elf-missing", (payload) => log("elf-missing", payload));
   current.on("panic", (payload) => log("panic", payload));
   current.on("crash-report", (payload) => log("crash-report", payload.text));
   current.on("coredump", (payload) => log("coredump", { chars: payload.base64.length, progName: payload.progName }));

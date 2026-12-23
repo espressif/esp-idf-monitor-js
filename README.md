@@ -63,7 +63,7 @@ Address decoration uses the ELF symbol table, the DWARF line table, and DWARF in
 
 A RISC-V panic dump is unwound from the captured registers and stack when `decodePanic` is `backtrace`. Each loaded application ELF is tried until `MEPC` lands in one of them. The hex stack is shown when unwind cannot run.
 
-A UART core dump is parsed in the page. The report prints a skipped-task marker, interrupt context, panic details, uptime, exception cause, a SHA warning when the dump is from a different firmware, crashed-task registers, the thread list, the memory map, and task backtraces. RISC-V tasks unwind from `.debug_frame` or `.eh_frame`. Xtensa tasks unwind from the windowed base-save area. Each task uses the application ELF whose ranges cover that task's PC. When the boot SHA line arrives and no ELF is loaded, the monitor prints that the ELF file was not found.
+A UART core dump is parsed in the page. The report prints a skipped-task marker, interrupt context, panic details, uptime, exception cause, a SHA warning when the dump is from a different firmware, crashed-task registers, the thread list, the memory map, and task backtraces. RISC-V tasks unwind from `.debug_frame` or `.eh_frame`. Xtensa tasks unwind from the windowed base-save area. Each task uses the application ELF whose ranges cover that task's PC. When `start()` runs with no application ELF, the monitor emits `elf-missing`. When the boot SHA line arrives and no ELF is loaded, the monitor prints that the ELF file was not found.
 
 A panic session emits `crash-report` with a compact `text` block. The page subscribes to `crash-report`. The library does not include an MCP server.
 
