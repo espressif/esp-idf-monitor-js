@@ -17,6 +17,7 @@ export interface LineSink {
 /**
  * Assemble serial bytes into lines. A partial line is flushed after `flushIntervalMs`
  * unless a core dump is in progress, because espcoredump treats a blank line as the end.
+ * A trailing CR is held until LF arrives, so a CRLF split across serial reads stays one line.
  */
 export class LineBuffer {
   private decoder = new TextDecoder("utf-8", { fatal: true });
@@ -78,12 +79,16 @@ export class LineBuffer {
 
   /**
    * Emit every complete line, keeping a trailing fragment that has no newline.
+   * A trailing CR is kept as well, because the matching LF may arrive in the next read.
    * @returns {void}
    */
   private drain(): void {
     while (this.pending.length > 0) {
       const match = /\r\n|\n|\r/.exec(this.pending);
       if (!match) {
+        return;
+      }
+      if (match[0] === "\r" && match.index + 1 === this.pending.length) {
         return;
       }
       const end = match.index + match[0].length;

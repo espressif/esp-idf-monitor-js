@@ -161,6 +161,31 @@ test("unwinds a RISC-V panic against a later application ELF", async () => {
   }
 });
 
+test("unwinds a RISC-V panic when CRLF is split after MHARTID", async () => {
+  const elf = readFileSync(join(fixtures, "riscv.elf"));
+  const { monitor, port, terminal } = await startPanicMonitor(elf);
+  const panics = [];
+  monitor.on("panic", (event) => panics.push(event));
+  try {
+    const text = (PANIC.endsWith("\n") ? PANIC : `${PANIC}\n`).replace(/\n/g, "\r\n");
+    const marker = "MHARTID : 0x00000000  \r\n";
+    const split = text.indexOf(marker) + marker.length - 1;
+    assert.equal(text[split - 1], "\r");
+    assert.equal(text[split], "\n");
+    port.push(bytes(text.slice(0, split)));
+    port.push(bytes(text.slice(split)));
+    await waitFor(() => panics.length === 1, "split CRLF panic");
+    const shown = terminal.text();
+    assert.match(shown, /--- Backtrace:/);
+    assert.match(shown, /--- #0 .*store/);
+    assert.equal(shown.includes("3fc80000:"), false);
+    assert.equal(shown.includes("Stack memory:"), false);
+    assert.equal(panics[0].text.includes("Stack memory:"), true);
+  } finally {
+    await monitor.stop();
+  }
+});
+
 test("prints the DWARF 5 RISC-V backtrace", async () => {
   const elf = readFileSync(join(fixtures, "riscv-dwarf5.elf"));
   const { monitor, port, terminal } = await startPanicMonitor(elf);
