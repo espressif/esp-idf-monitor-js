@@ -1,6 +1,6 @@
 {
   "name": "@espressif/esp-idf-monitor-js",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Browser serial monitor for ESP-IDF, using Web Serial or a WebUSB serial port.",
   "type": "module",
   "module": "lib/index.js",
