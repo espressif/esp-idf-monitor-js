@@ -71,6 +71,63 @@ test("shows every line when the filter is empty, including plain text", async ()
   }
 });
 
+test("sends the edited prompt line on Enter", async () => {
+  const { monitor, port, terminal } = await startMonitor();
+  try {
+    terminal.type("dd");
+    terminal.type("\x7f");
+    terminal.type("x");
+    assert.equal(terminal.text().includes("dd"), true);
+    assert.equal(Buffer.concat(port.written).length, 0);
+    terminal.type("\r");
+    await waitFor(() => Buffer.concat(port.written).toString("latin1") === "dx\r", "edited line");
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("does not send arrow keys while editing a prompt line", async () => {
+  const { monitor, port, terminal } = await startMonitor();
+  try {
+    terminal.type("\x1b[A");
+    terminal.type("\x1b[B");
+    terminal.type("ok");
+    terminal.type("\r");
+    await waitFor(() => Buffer.concat(port.written).toString("latin1") === "ok\r", "line without arrows");
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("forwards keys immediately after a linenoise cursor query", async () => {
+  const { monitor, port, terminal } = await startMonitor();
+  try {
+    port.push(bytes("\x1b[6n"));
+    await waitFor(() => terminal.text().includes("\x1b[6n"), "cursor query");
+    terminal.type("hello");
+    terminal.type("\x7f");
+    await waitFor(() => Buffer.concat(port.written).toString("latin1").includes("hello\b"), "raw keys");
+    port.push(bytes("\resp> hell\x1b[0K\r\x1b[8C"));
+    await waitFor(() => terminal.text().includes("esp> hell\x1b[0K"), "linenoise redraw");
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("does not print the chip echo of a submitted line twice", async () => {
+  const { monitor, port, terminal } = await startMonitor();
+  try {
+    terminal.type("dx");
+    terminal.type("\r");
+    await waitFor(() => Buffer.concat(port.written).toString("latin1") === "dx\r", "submitted line");
+    port.push(bytes("dx\r\nGot test name: dx\r\n"));
+    await waitFor(() => terminal.text().includes("Got test name: dx"), "chip reply");
+    assert.equal(terminal.text().split("dx").length - 1, 2);
+  } finally {
+    await monitor.stop();
+  }
+});
+
 test("forwards keys, serves the menu, and does not send Ctrl+C as exit", async () => {
   const { monitor, port, terminal } = await startMonitor();
   const menus = [];
@@ -80,6 +137,7 @@ test("forwards keys, serves the menu, and does not send Ctrl+C as exit", async (
   try {
     terminal.type("\x03");
     terminal.type("a");
+    terminal.type("\r");
     terminal.type("\x14\x14");
     terminal.type("\x14a");
     terminal.type("\x14\x05");

@@ -40,14 +40,11 @@ test("joins a CRLF split across two reads into one line", () => {
   }
 });
 
-test("still splits a lone CR that is followed by more text", () => {
+test("keeps a CR that is followed by more text inside the same log line", () => {
   const { buffer, lines } = collect();
   try {
     buffer.push(bytes("first\rsecond\n"));
-    assert.deepEqual(lines, [
-      { fragment: "first\r", newline: true },
-      { fragment: "second\n", newline: true },
-    ]);
+    assert.deepEqual(lines, [{ fragment: "first\rsecond\n", newline: true }]);
   } finally {
     buffer.dispose();
   }
@@ -60,6 +57,36 @@ test("flushes a trailing CR as a partial line after the quiet interval", async (
     assert.deepEqual(lines, []);
     await new Promise((resolve) => setTimeout(resolve, 80));
     assert.deepEqual(lines, [{ fragment: "prompt\r", newline: false }]);
+  } finally {
+    buffer.dispose();
+  }
+});
+
+test("shows a linenoise redraw immediately instead of splitting on CR", () => {
+  const { buffer, lines } = collect();
+  try {
+    buffer.push(bytes("\resp> hell\x1b[0K\r\x1b[8C"));
+    assert.deepEqual(lines, [{ fragment: "\resp> hell\x1b[0K\r\x1b[8C", newline: false }]);
+  } finally {
+    buffer.dispose();
+  }
+});
+
+test("shows a dumb-mode backspace erase immediately", () => {
+  const { buffer, lines } = collect();
+  try {
+    buffer.push(bytes("\b "));
+    assert.deepEqual(lines, [{ fragment: "\b ", newline: false }]);
+  } finally {
+    buffer.dispose();
+  }
+});
+
+test("shows a cursor-position query immediately", () => {
+  const { buffer, lines } = collect();
+  try {
+    buffer.push(bytes("\x1b[6n"));
+    assert.deepEqual(lines, [{ fragment: "\x1b[6n", newline: false }]);
   } finally {
     buffer.dispose();
   }

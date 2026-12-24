@@ -48,7 +48,9 @@ export class ConsoleParser {
     if (key === this.keys.exit) {
       return { kind: "command", action: "exit" };
     }
-    return { kind: "bytes", data: this.translate(key) };
+    // xterm sends Backspace as DEL. pyserial maps that to BS before idf.py monitor writes it.
+    const forwarded = key === "\x7f" ? "\b" : key;
+    return { kind: "bytes", data: this.translate(forwarded) };
   }
 
   /**

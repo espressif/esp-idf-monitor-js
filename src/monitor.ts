@@ -90,6 +90,14 @@ export class IDFMonitor {
   private lookback: string[] = [];
   /** True after a flushed partial line was printed, so the rest of that line is shown too. */
   private forceLinePrint = false;
+  /** True after a linenoise probe or redraw, when keys are forwarded immediately. */
+  private rawKeys = false;
+  /** Locally edited prompt line, sent only when Enter is pressed. */
+  private lineBuffer = "";
+  /** Incomplete escape sequence from the terminal, ignored while line editing. */
+  private pendingEsc = "";
+  /** Chip echo of the submitted line that should not be printed again. */
+  private suppressEcho = "";
   private waiter: ExpectWaiter | null = null;
   private state: "idle" | "running" | "stopped" = "idle";
   private stopRequested = false;
@@ -580,10 +588,116 @@ export class IDFMonitor {
         continue;
       }
       if (parsed.kind === "bytes") {
-        void this.writeDevice(encoder.encode(parsed.data));
+        if (this.rawKeys) {
+          void this.writeDevice(encoder.encode(parsed.data));
+        } else {
+          this.editLine(key);
+        }
         continue;
       }
       void this.runMenu(parsed.action, parsed.key);
+    }
+  }
+
+  /**
+   * Edit one prompt character locally and send the finished line on Enter.
+   * Arrow-key sequences are ignored so they cannot leak into the chip buffer.
+   * @param {string} key Original terminal character.
+   * @returns {void}
+   */
+  private editLine(key: string): void {
+    if (this.pendingEsc.length > 0 || key === "\x1b") {
+      this.pendingEsc += key;
+      if (this.escapeComplete(this.pendingEsc)) {
+        this.pendingEsc = "";
+      }
+      return;
+    }
+    if (key === "\r" || key === "\n") {
+      const line = this.lineBuffer;
+      this.lineBuffer = "";
+      this.suppressEcho = line;
+      void this.writeDevice(encoder.encode(line + this.eol));
+      return;
+    }
+    if (key === "\x7f" || key === "\b") {
+      if (this.lineBuffer.length === 0) {
+        return;
+      }
+      this.lineBuffer = this.lineBuffer.slice(0, -1);
+      this.writeTerminal("\b \b");
+      return;
+    }
+    const code = key.charCodeAt(0);
+    if (code < 32) {
+      void this.writeDevice(encoder.encode(key));
+      return;
+    }
+    this.lineBuffer += key;
+    this.writeTerminal(key);
+  }
+
+  /**
+   * Whether `sequence` is a complete terminal escape sequence.
+   * @param {string} sequence Bytes collected since ESC.
+   * @returns {boolean} True when the sequence can be discarded.
+   */
+  private escapeComplete(sequence: string): boolean {
+    if (sequence === "\x1b") {
+      return false;
+    }
+    if (sequence.startsWith("\x1b[")) {
+      return sequence.length >= 3 && /[@-~]/.test(sequence[sequence.length - 1]);
+    }
+    if (sequence.startsWith("\x1bO")) {
+      return sequence.length >= 3;
+    }
+    return sequence.length >= 2;
+  }
+
+  /**
+   * Drop the chip echo of a line that was already shown while editing.
+   * @param {string} fragment Chip text about to be printed.
+   * @returns {string} Fragment with the duplicate echo removed.
+   */
+  private withoutSubmittedEcho(fragment: string): string {
+    if (this.suppressEcho.length === 0) {
+      return fragment;
+    }
+    let index = 0;
+    while (index < fragment.length && this.suppressEcho.length > 0) {
+      if (fragment[index] === this.suppressEcho[0]) {
+        this.suppressEcho = this.suppressEcho.slice(1);
+        index += 1;
+        continue;
+      }
+      if (fragment[index] === "\r" || fragment[index] === "\n") {
+        this.suppressEcho = "";
+        break;
+      }
+      this.suppressEcho = "";
+      break;
+    }
+    return fragment.slice(index);
+  }
+
+  /**
+   * Enter raw key forwarding after the chip starts a linenoise console.
+   * @param {string} fragment Chip text.
+   * @returns {void}
+   */
+  private noteInteractiveConsole(fragment: string): void {
+    if (this.rawKeys) {
+      return;
+    }
+    if (
+      fragment.includes("\x1b[5n") ||
+      fragment.includes("\x1b[6n") ||
+      (fragment.includes("\r") && fragment.includes("\x1b["))
+    ) {
+      this.rawKeys = true;
+      this.lineBuffer = "";
+      this.pendingEsc = "";
     }
   }
 
@@ -695,10 +809,12 @@ export class IDFMonitor {
   /**
    * Decode one chip fragment. Detectors run before the print filter.
    * @param {string} fragment Text, including a trailing newline when it has one.
-   * @param {boolean} newline True when the fragment ends a line.
+   * @param {boolean} newline True when the fragment ends a log line with LF.
    * @returns {void}
    */
   private handleFragment(fragment: string, newline: boolean): void {
+    this.noteInteractiveConsole(fragment);
+    const finished = newline && fragment.endsWith("\n");
     const stripped = fragment.replace(/\r|\n/g, "");
     this.remember(stripped);
     this.crash.push(stripped);
@@ -741,7 +857,7 @@ export class IDFMonitor {
     }
 
     const gdb = this.gdb.push(stripped);
-    this.printChip(fragment, newline, stripped, this.panic.suppressing);
+    this.printChip(fragment, finished, stripped, this.panic.suppressing);
     if (panicText !== null) {
       if (unwound !== undefined) {
         this.events.emit("panic", {
@@ -768,7 +884,7 @@ export class IDFMonitor {
   /**
    * Filter, color, timestamp, and decorate one fragment.
    * @param {string} fragment Original fragment, including its newline.
-   * @param {boolean} newline Whether the fragment ends a line.
+   * @param {boolean} newline Whether the fragment ends a log line with LF.
    * @param {string} stripped Fragment without CR or LF.
    * @param {boolean} forceHide True while a panic stack dump is being captured.
    * @returns {void}
@@ -797,7 +913,11 @@ export class IDFMonitor {
     if (!printed) {
       return;
     }
-    this.writeTerminal(this.stamper.apply(this.colorizer.apply(fragment)));
+    const visible = this.withoutSubmittedEcho(fragment);
+    if (visible.length === 0) {
+      return;
+    }
+    this.writeTerminal(this.stamper.apply(this.colorizer.apply(visible)));
     if (!this.decodeAddresses || !this.decoder) {
       return;
     }
