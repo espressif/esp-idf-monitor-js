@@ -4991,9 +4991,11 @@ class $fbf1986ca065a802$export$1361cef77c86af7d {
             kind: "command",
             action: "exit"
         };
+        // xterm sends Backspace as DEL. pyserial maps that to BS before idf.py monitor writes it.
+        const forwarded = key === "\x7f" ? "\b" : key;
         return {
             kind: "bytes",
-            data: this.translate(key)
+            data: this.translate(forwarded)
         };
     }
     /**
@@ -5895,6 +5897,9 @@ class $bb7cc78af024654d$export$da8a3f0a8c341966 {
 /**
  * Assemble serial bytes into lines. A partial line is flushed after `flushIntervalMs`
  * unless a core dump is in progress, because espcoredump treats a blank line as the end.
+ * A trailing CR is held until LF arrives, so a CRLF split across serial reads stays one line.
+ * Backspace, DEL, CSI sequences, and a CR that is already followed by more text are
+ * cursor-editing output, so they are shown immediately and are not treated as log lines.
  */ class $1e8d6b77916ce4af$export$847279c81ebe76ec {
     /**
      * @param {LineSink} sink Consumer of complete lines.
@@ -5935,13 +5940,8 @@ class $bb7cc78af024654d$export$da8a3f0a8c341966 {
         }
         if (text.length === 0) return;
         this.pending += text;
-        if (this.pending.startsWith("\u001b[5n")) {
-            this.emit(this.pending, false);
-            this.pending = "";
-            this.clearTimer();
-            return;
-        }
         this.drain();
+        this.emitInteractive();
         this.armTimer();
     }
     /**
@@ -5952,10 +5952,12 @@ class $bb7cc78af024654d$export$da8a3f0a8c341966 {
     }
     /**
      * Emit every complete line, keeping a trailing fragment that has no newline.
+     * A trailing CR is kept as well, because the matching LF may arrive in the next read.
+     * A CR followed by more text is cursor motion, not a line ending.
      * @returns {void}
      */ drain() {
         while(this.pending.length > 0){
-            const match = /\r\n|\n|\r/.exec(this.pending);
+            const match = /\r\n|\n/.exec(this.pending);
             if (!match) return;
             const end = match.index + match[0].length;
             const line = this.pending.slice(0, end);
@@ -5963,6 +5965,26 @@ class $bb7cc78af024654d$export$da8a3f0a8c341966 {
             this.sink.push(line, true);
         }
         this.clearTimer();
+    }
+    /**
+     * Show prompt editing and terminal queries without waiting for a newline.
+     * A trailing CR is left in place so a split CRLF can still join.
+     * @returns {void}
+     */ emitInteractive() {
+        if (this.pending.length === 0 || this.coredumpActive() || !this.isInteractive(this.pending)) return;
+        const line = this.pending;
+        this.pending = "";
+        this.clearTimer();
+        this.sink.push(line, false);
+    }
+    /**
+     * Whether `text` is cursor editing or a terminal query rather than a log line.
+     * @param {string} text Pending chip text.
+     * @returns {boolean} True when the text should be shown immediately.
+     */ isInteractive(text) {
+        if (text.includes("\b") || text.includes("\x7f") || text.includes("\u001b[")) return true;
+        const cr = text.indexOf("\r");
+        return cr !== -1 && cr < text.length - 1;
     }
     /**
      * Schedule a flush of the current partial line.
@@ -5986,14 +6008,6 @@ class $bb7cc78af024654d$export$da8a3f0a8c341966 {
             clearTimeout(this.timer);
             this.timer = null;
         }
-    }
-    /**
-     * Forward one fragment.
-     * @param {string} fragment Text to emit.
-     * @param {boolean} newline Whether it ends a line.
-     * @returns {void}
-     */ emit(fragment, newline) {
-        this.sink.push(fragment, newline);
     }
 }
 
@@ -7651,6 +7665,10 @@ class $43aed50567359e70$export$994cc3c82a007a0 {
         this.writeQueue = Promise.resolve();
         this.lookback = [];
         /** True after a flushed partial line was printed, so the rest of that line is shown too. */ this.forceLinePrint = false;
+        /** True after a linenoise probe or redraw, when keys are forwarded immediately. */ this.rawKeys = false;
+        /** Locally edited prompt line, sent only when Enter is pressed. */ this.lineBuffer = "";
+        /** Incomplete escape sequence from the terminal, ignored while line editing. */ this.pendingEsc = "";
+        /** Chip echo of the submitted line that should not be printed again. */ this.suppressEcho = "";
         this.waiter = null;
         this.state = "idle";
         this.stopRequested = false;
@@ -8077,10 +8095,87 @@ class $43aed50567359e70$export$994cc3c82a007a0 {
             const parsed = this.parser.parse(key);
             if (parsed.kind === "arm") continue;
             if (parsed.kind === "bytes") {
-                this.writeDevice($43aed50567359e70$var$encoder.encode(parsed.data));
+                if (this.rawKeys) this.writeDevice($43aed50567359e70$var$encoder.encode(parsed.data));
+                else this.editLine(key);
                 continue;
             }
             this.runMenu(parsed.action, parsed.key);
+        }
+    }
+    /**
+     * Edit one prompt character locally and send the finished line on Enter.
+     * Arrow-key sequences are ignored so they cannot leak into the chip buffer.
+     * @param {string} key Original terminal character.
+     * @returns {void}
+     */ editLine(key) {
+        if (this.pendingEsc.length > 0 || key === "\x1b") {
+            this.pendingEsc += key;
+            if (this.escapeComplete(this.pendingEsc)) this.pendingEsc = "";
+            return;
+        }
+        if (key === "\r" || key === "\n") {
+            const line = this.lineBuffer;
+            this.lineBuffer = "";
+            this.suppressEcho = line;
+            this.writeDevice($43aed50567359e70$var$encoder.encode(line + this.eol));
+            return;
+        }
+        if (key === "\x7f" || key === "\b") {
+            if (this.lineBuffer.length === 0) return;
+            this.lineBuffer = this.lineBuffer.slice(0, -1);
+            this.writeTerminal("\b \b");
+            return;
+        }
+        const code = key.charCodeAt(0);
+        if (code < 32) {
+            this.writeDevice($43aed50567359e70$var$encoder.encode(key));
+            return;
+        }
+        this.lineBuffer += key;
+        this.writeTerminal(key);
+    }
+    /**
+     * Whether `sequence` is a complete terminal escape sequence.
+     * @param {string} sequence Bytes collected since ESC.
+     * @returns {boolean} True when the sequence can be discarded.
+     */ escapeComplete(sequence) {
+        if (sequence === "\x1b") return false;
+        if (sequence.startsWith("\x1b[")) return sequence.length >= 3 && /[@-~]/.test(sequence[sequence.length - 1]);
+        if (sequence.startsWith("\x1bO")) return sequence.length >= 3;
+        return sequence.length >= 2;
+    }
+    /**
+     * Drop the chip echo of a line that was already shown while editing.
+     * @param {string} fragment Chip text about to be printed.
+     * @returns {string} Fragment with the duplicate echo removed.
+     */ withoutSubmittedEcho(fragment) {
+        if (this.suppressEcho.length === 0) return fragment;
+        let index = 0;
+        while(index < fragment.length && this.suppressEcho.length > 0){
+            if (fragment[index] === this.suppressEcho[0]) {
+                this.suppressEcho = this.suppressEcho.slice(1);
+                index += 1;
+                continue;
+            }
+            if (fragment[index] === "\r" || fragment[index] === "\n") {
+                this.suppressEcho = "";
+                break;
+            }
+            this.suppressEcho = "";
+            break;
+        }
+        return fragment.slice(index);
+    }
+    /**
+     * Enter raw key forwarding after the chip starts a linenoise console.
+     * @param {string} fragment Chip text.
+     * @returns {void}
+     */ noteInteractiveConsole(fragment) {
+        if (this.rawKeys) return;
+        if (fragment.includes("\x1b[5n") || fragment.includes("\x1b[6n") || fragment.includes("\r") && fragment.includes("\x1b[")) {
+            this.rawKeys = true;
+            this.lineBuffer = "";
+            this.pendingEsc = "";
         }
     }
     /**
@@ -8184,10 +8279,12 @@ class $43aed50567359e70$export$994cc3c82a007a0 {
     /**
      * Decode one chip fragment. Detectors run before the print filter.
      * @param {string} fragment Text, including a trailing newline when it has one.
-     * @param {boolean} newline True when the fragment ends a line.
+     * @param {boolean} newline True when the fragment ends a log line with LF.
      * @returns {void}
      */ handleFragment(fragment, newline) {
         var _a, _b;
+        this.noteInteractiveConsole(fragment);
+        const finished = newline && fragment.endsWith("\n");
         const stripped = fragment.replace(/\r|\n/g, "");
         this.remember(stripped);
         this.crash.push(stripped);
@@ -8229,7 +8326,7 @@ class $43aed50567359e70$export$994cc3c82a007a0 {
             }
         }
         const gdb = this.gdb.push(stripped);
-        this.printChip(fragment, newline, stripped, this.panic.suppressing);
+        this.printChip(fragment, finished, stripped, this.panic.suppressing);
         if (panicText !== null) {
             if (unwound !== undefined) this.events.emit("panic", {
                 text: panicText,
@@ -8264,7 +8361,7 @@ class $43aed50567359e70$export$994cc3c82a007a0 {
     /**
      * Filter, color, timestamp, and decorate one fragment.
      * @param {string} fragment Original fragment, including its newline.
-     * @param {boolean} newline Whether the fragment ends a line.
+     * @param {boolean} newline Whether the fragment ends a log line with LF.
      * @param {string} stripped Fragment without CR or LF.
      * @param {boolean} forceHide True while a panic stack dump is being captured.
      * @returns {void}
@@ -8293,7 +8390,9 @@ class $43aed50567359e70$export$994cc3c82a007a0 {
             printed: printed
         });
         if (!printed) return;
-        this.writeTerminal(this.stamper.apply(this.colorizer.apply(fragment)));
+        const visible = this.withoutSubmittedEcho(fragment);
+        if (visible.length === 0) return;
+        this.writeTerminal(this.stamper.apply(this.colorizer.apply(visible)));
         if (!this.decodeAddresses || !this.decoder) return;
         for (const hit of this.decoder.push(stripped, newline))this.emitAddress(hit);
     }
@@ -8493,6 +8592,7 @@ class $43aed50567359e70$export$994cc3c82a007a0 {
         });
     }
 }
+
 
 
 
@@ -9015,4 +9115,4 @@ function $382e02c9bbd5d50b$var$required(id) {
 }
 
 
-//# sourceMappingURL=typescript.a2853ad2.js.map
+//# sourceMappingURL=typescript.a0c8bdcf.js.map
