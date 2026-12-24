@@ -71,6 +71,63 @@ test("shows every line when the filter is empty, including plain text", async ()
   }
 });
 
+test("sends the edited prompt line on Enter", async () => {
+  const { monitor, port, terminal } = await startMonitor();
+  try {
+    terminal.type("dd");
+    terminal.type("\x7f");
+    terminal.type("x");
+    assert.equal(terminal.text().includes("dd"), true);
+    assert.equal(Buffer.concat(port.written).length, 0);
+    terminal.type("\r");
+    await waitFor(() => Buffer.concat(port.written).toString("latin1") === "dx\r", "edited line");
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("does not send arrow keys while editing a prompt line", async () => {
+  const { monitor, port, terminal } = await startMonitor();
+  try {
+    terminal.type("\x1b[A");
+    terminal.type("\x1b[B");
+    terminal.type("ok");
+    terminal.type("\r");
+    await waitFor(() => Buffer.concat(port.written).toString("latin1") === "ok\r", "line without arrows");
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("forwards keys immediately after a linenoise cursor query", async () => {
+  const { monitor, port, terminal } = await startMonitor();
+  try {
+    port.push(bytes("\x1b[6n"));
+    await waitFor(() => terminal.text().includes("\x1b[6n"), "cursor query");
+    terminal.type("hello");
+    terminal.type("\x7f");
+    await waitFor(() => Buffer.concat(port.written).toString("latin1").includes("hello\b"), "raw keys");
+    port.push(bytes("\resp> hell\x1b[0K\r\x1b[8C"));
+    await waitFor(() => terminal.text().includes("esp> hell\x1b[0K"), "linenoise redraw");
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("does not print the chip echo of a submitted line twice", async () => {
+  const { monitor, port, terminal } = await startMonitor();
+  try {
+    terminal.type("dx");
+    terminal.type("\r");
+    await waitFor(() => Buffer.concat(port.written).toString("latin1") === "dx\r", "submitted line");
+    port.push(bytes("dx\r\nGot test name: dx\r\n"));
+    await waitFor(() => terminal.text().includes("Got test name: dx"), "chip reply");
+    assert.equal(terminal.text().split("dx").length - 1, 2);
+  } finally {
+    await monitor.stop();
+  }
+});
+
 test("forwards keys, serves the menu, and does not send Ctrl+C as exit", async () => {
   const { monitor, port, terminal } = await startMonitor();
   const menus = [];
@@ -80,6 +137,7 @@ test("forwards keys, serves the menu, and does not send Ctrl+C as exit", async (
   try {
     terminal.type("\x03");
     terminal.type("a");
+    terminal.type("\r");
     terminal.type("\x14\x14");
     terminal.type("\x14a");
     terminal.type("\x14\x05");
@@ -147,6 +205,30 @@ test("startup hard reset pulses EN and bootloader reset follows the chip delays"
   }
 });
 
+test("uses the short ESP32 bootloader delays from revision 100", async () => {
+  const port = createFakePort();
+  const terminal = createTerminal();
+  const delays = [];
+  const monitor = new IDFMonitor({
+    port,
+    terminal,
+    target: "esp32",
+    revision: 100,
+    noReset: true,
+    flushIntervalMs: 5000,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+  });
+  try {
+    await monitor.start();
+    await monitor.bootloader();
+    assert.deepEqual(delays, [100, 50]);
+  } finally {
+    await monitor.stop();
+  }
+});
+
 test("uses the USB-JTAG sequence when the product id is 0x1001", async () => {
   const { monitor, port, delays } = await startMonitor({
     info: { usbVendorId: 0x303a, usbProductId: 0x1001 },
@@ -197,11 +279,66 @@ test("decodes symbols, reports a ROM hit, and warns on SHA-256 mismatch", async 
     assert.equal(addresses[0].trace[0].path, undefined);
     assert.equal(addresses[1].trace[0].path, "ROM");
     assert.match(terminal.text(), /--- 0x40000000: app_main/);
-    assert.match(terminal.text(), /--- 0x40010000: \?\? at ROM/);
+    assert.match(terminal.text(), /--- 0x40010000: \?\? in ROM/);
     assert.equal(terminal.text().includes("0x3ffb0000:"), false);
     assert.equal(hashes[0].match, true);
     assert.equal(hashes[1].match, false);
     assert.match(terminal.text(), /ELF SHA256 mismatch/);
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("warns that no ELF is loaded when the SHA line arrives", async () => {
+  const port = createFakePort();
+  const terminal = createTerminal();
+  const monitor = new IDFMonitor({
+    port,
+    terminal,
+    noReset: true,
+    flushIntervalMs: 5000,
+    sleep: async () => undefined,
+  });
+  const missing = [];
+  const hashes = [];
+  monitor.on("elf-missing", (event) => missing.push(event));
+  monitor.on("elf-sha256", (event) => hashes.push(event));
+  try {
+    await monitor.start();
+    assert.equal(missing.length, 1);
+    assert.equal(typeof missing[0].message, "string");
+    assert.equal(missing[0].message.length > 0, true);
+    assert.equal(hashes.length, 0);
+    port.push(bytes("ELF file SHA256: aabbcc\n"));
+    await waitFor(() => hashes.length === 1, "sha line");
+    assert.match(terminal.text(), /ELF file not found/);
+    assert.equal(terminal.text().includes("ELF SHA256 mismatch"), false);
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("decodes a bootloader ELF address that is not in the application image", async () => {
+  const app = buildElf({ addr: 0x40000000, symbol: "app_main" });
+  const boot = buildElf({ addr: 0x40080000, symbol: "bootloader_main" });
+  const { monitor, port, terminal } = await startMonitor({
+    monitor: {
+      elfFiles: [
+        { name: "app.elf", data: app },
+        { name: "bootloader.elf", data: boot },
+      ],
+      decodeAddresses: true,
+    },
+  });
+  const addresses = [];
+  monitor.on("address", (event) => addresses.push(event));
+  try {
+    port.push(bytes("entry 0x40000000 boot 0x40080000\n"));
+    await waitFor(() => addresses.length === 2, "app and bootloader addresses");
+    assert.equal(addresses[0].trace[0].func, "app_main");
+    assert.equal(addresses[1].trace[0].func, "bootloader_main");
+    assert.match(terminal.text(), /--- 0x40000000: app_main/);
+    assert.match(terminal.text(), /--- 0x40080000: bootloader_main/);
   } finally {
     await monitor.stop();
   }
@@ -212,11 +349,11 @@ test("holds a split address until the fragment is finished", async () => {
   const decoder = new SymbolAddressDecoder([elf]);
   assert.deepEqual(decoder.push("0x4000", false), []);
   const frames = decoder.push("0000", true);
-  assert.equal(frames[0].func, "app_main");
+  assert.equal(frames[0].trace[0].func, "app_main");
   assert.equal(frames[0].address, 0x40000000);
 });
 
-test("captures a panic backtrace and hides the stack dump", async () => {
+test("captures a panic backtrace and shows the stack dump when unwind fails", async () => {
   const elf = buildElf();
   const { monitor, port, terminal } = await startMonitor({
     monitor: { elfFiles: [{ name: "app.elf", data: elf }], decodePanic: "backtrace" },
@@ -232,8 +369,57 @@ test("captures a panic backtrace and hides the stack dump", async () => {
     assert.equal(started.length, 1);
     assert.match(terminal.text(), /Stack dump detected/);
     assert.match(terminal.text(), /PC      : 0x40000000/);
-    assert.equal(terminal.text().includes("ff ff"), false);
+    assert.equal(terminal.text().includes("ff ff"), true);
     assert.equal(panics[0].frames[0].func, "app_main");
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("keeps the first core of a dual-core RISC-V panic dump", async () => {
+  const elf = buildElf();
+  const { monitor, port, terminal } = await startMonitor({
+    monitor: { elfFiles: [{ name: "app.elf", data: elf }], decodePanic: "backtrace" },
+  });
+  /** @type {Array<{ text: string, frames: Array<{ func: string }> }>} */
+  const panics = [];
+  const started = [];
+  monitor.on("panic-start", () => started.push(true));
+  monitor.on("panic", (event) => panics.push(event));
+  try {
+    port.push(
+      bytes(
+        [
+          "Guru Meditation Error: Core  0 panic'ed (Store access fault).",
+          "Core  0 register dump:",
+          "MEPC    : 0x40000000",
+          "Stack memory:",
+          "aa aa",
+          "",
+          "Core  1 register dump:",
+          "MEPC    : 0x40000008",
+          "Stack memory:",
+          "bb bb",
+          "",
+          "ELF file SHA256: aabbccdd",
+          "",
+        ].join("\n"),
+      ),
+    );
+    await waitFor(() => panics.length === 1, "first-core panic");
+    await waitFor(() => terminal.text().includes("bb bb"), "second-core stack");
+    assert.equal(started.length, 1);
+    assert.equal(panics.length, 1);
+    assert.match(panics[0].text, /Core  0 register dump:/);
+    assert.equal(panics[0].text.includes("Core  1 register dump:"), false);
+    assert.equal(terminal.text().includes("aa aa"), true);
+    assert.equal(terminal.text().includes("bb bb"), true);
+    assert.match(terminal.text(), /Core  1 register dump:/);
+
+    port.push(bytes("rst:0x1 (POWERON),boot:0x8 (SPI_FAST_FLASH_BOOT)\n"));
+    port.push(bytes("Core  0 register dump:\nMEPC    : 0x40000000\nStack memory:\ncc cc\n\n"));
+    await waitFor(() => panics.length === 2, "panic after reboot");
+    assert.equal(started.length, 2);
   } finally {
     await monitor.stop();
   }
@@ -258,12 +444,12 @@ test("answers the core-dump prompt and emits the base64 body", async () => {
     port.push(bytes(`${body}\n`));
     port.push(bytes("================= CORE DUMP END =================\n"));
     await waitFor(() => dumps.length === 1, "coredump");
+    await waitFor(() => terminal.text().includes("AAAA"), "reprinted dump");
     assert.equal(dumps[0], body);
     assert.deepEqual(progress, [1024]);
     assert.match(terminal.text(), /CORE DUMP START/);
     assert.match(terminal.text(), /CORE DUMP END/);
-    assert.equal(terminal.text().includes("AAAA"), false);
-    assert.equal(terminal.text().includes("BBBB"), false);
+    assert.equal(terminal.text().includes("BBBB"), true);
   } finally {
     await monitor.stop();
   }
@@ -306,6 +492,52 @@ test("expect matches the look-back and rejects on timeout", async () => {
     port.push(bytes("later\n"));
     assert.equal(await pending, "later");
     await assert.rejects(monitor.expect("missing", 0.05), /timed out/);
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("emits flash events from the public flash helpers", async () => {
+  const { monitor } = await startMonitor();
+  const flashes = [];
+  monitor.on("flash", (event) => flashes.push(event));
+  try {
+    monitor.flash();
+    monitor.appFlash();
+    monitor.flashAll();
+    assert.deepEqual(flashes, [
+      { target: "flash", full: false, encrypted: false },
+      { target: "app-flash", full: false, encrypted: false },
+      { target: "flash", full: true, encrypted: false },
+    ]);
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("starts in-memory log capture when saveLog is set", async () => {
+  const { monitor, port, terminal } = await startMonitor({ monitor: { saveLog: true } });
+  try {
+    port.push(bytes("saved-at-start\n"));
+    await waitFor(() => terminal.text().includes("saved-at-start"), "saved line");
+    const logs = [];
+    monitor.on("log-toggle", (event) => logs.push(event));
+    assert.equal(monitor.toggleLog(), false);
+    assert.match(logs[0].text, /saved-at-start/);
+  } finally {
+    await monitor.stop();
+  }
+});
+
+test("prints the rest of a flushed partial line even when the fragment fails the filter", async () => {
+  const { monitor, port, terminal } = await startMonitor({
+    monitor: { printFilter: "wifi:E *:N", flushIntervalMs: 40 },
+  });
+  try {
+    port.push(bytes("E (11) wifi: do"));
+    await waitFor(() => terminal.text().includes("wifi: do"), "flushed partial");
+    port.push(bytes("wn\n"));
+    await waitFor(() => terminal.text().includes("wn"), "forced continuation");
   } finally {
     await monitor.stop();
   }
@@ -387,13 +619,13 @@ test("decodes a DWARF 4 line and leaves the gap after end_sequence unnamed", asy
   });
   const decoder = new SymbolAddressDecoder([await loadElf("app.elf", elf)]);
   const hit = decoder.lookup(0x40000000);
-  assert.equal(hit.func, "app_main");
-  assert.equal(hit.path, "main/hello_world_main.c");
-  assert.equal(hit.line, 17);
+  assert.equal(hit[0].func, "app_main");
+  assert.equal(hit[0].path, "main/hello_world_main.c");
+  assert.equal(hit[0].line, 17);
   const gap = decoder.lookup(0x40000008);
-  assert.equal(gap.func, "app_main");
-  assert.equal(gap.path, undefined);
-  assert.equal(gap.line, undefined);
+  assert.equal(gap[0].func, "app_main");
+  assert.equal(gap[0].path, undefined);
+  assert.equal(gap[0].line, undefined);
 
   const { monitor, port, terminal } = await startMonitor({
     monitor: { elfFiles: [{ name: "app.elf", data: elf }], decodeAddresses: true },
@@ -424,8 +656,8 @@ test("resolves a DWARF 5 path stored in .debug_line_str", async () => {
     ],
   });
   const frame = new SymbolAddressDecoder([await loadElf("app.elf", elf)]).lookup(0x40000000);
-  assert.equal(frame.path, "src/app.c");
-  assert.equal(frame.line, 4);
+  assert.equal(frame[0].path, "src/app.c");
+  assert.equal(frame[0].line, 4);
 });
 
 test("uses DW_AT_comp_dir when the DWARF 4 directory index is 0", async () => {
@@ -449,8 +681,8 @@ test("uses DW_AT_comp_dir when the DWARF 4 directory index is 0", async () => {
     ],
   });
   const frame = new SymbolAddressDecoder([await loadElf("app.elf", elf)]).lookup(0x40000000);
-  assert.equal(frame.path, "/opt/project/app.c");
-  assert.equal(frame.line, 9);
+  assert.equal(frame[0].path, "/opt/project/app.c");
+  assert.equal(frame[0].line, 9);
 });
 
 test("keeps the symbol when the line table is truncated", async () => {
@@ -458,8 +690,8 @@ test("keeps the symbol when the line table is truncated", async () => {
   const loaded = await loadElf("app.elf", elf);
   assert.equal(loaded.lines.length, 0);
   const frame = new SymbolAddressDecoder([loaded]).lookup(0x40000000);
-  assert.equal(frame.func, "app_main");
-  assert.equal(frame.path, undefined);
+  assert.equal(frame[0].func, "app_main");
+  assert.equal(frame[0].path, undefined);
 });
 
 test("gives up when the first open fails and attempts is 1", async () => {

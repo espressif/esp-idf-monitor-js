@@ -1,4 +1,8 @@
+import { inflateCompressedSections } from "./compress.js";
 import { readLineTable } from "./line-table.js";
+import { readDwarf } from "./dwarf/index.js";
+import { readLayout, sectionBytes } from "./dwarf/layout.js";
+import { FrameTable, readFrameTable } from "./frame-table.js";
 import { LoadedElf } from "../types.js";
 import { MonitorError } from "../types.js";
 
@@ -60,22 +64,53 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
  * Load executable ranges, named symbols, and DWARF line locations from an ELF image.
  * Both ELF32 and ELF64, little or big endian, are accepted. A ROM image skips the line table.
  * A missing or corrupt line table leaves {@link LoadedElf.lines} empty and does not fail the load.
+ * A missing or corrupt DWARF reader leaves {@link LoadedElf.dwarf} undefined and does not fail the load.
+ * A missing or corrupt `.debug_frame` falls back to `.eh_frame`. A missing or corrupt frame table leaves {@link LoadedElf.frameTable} undefined and does not fail the load.
  * @param {string} name Name reported in events.
  * @param {ArrayBuffer | Uint8Array} data ELF bytes.
  * @param {boolean} rom True when this is the ROM ELF. Addresses that hit it and have no symbol are labeled `ROM`.
  * @returns {Promise<LoadedElf>} Ranges, symbols, line intervals, and the file digest.
  */
 export async function loadElf(name: string, data: ArrayBuffer | Uint8Array, rom = false): Promise<LoadedElf> {
-  const bytes = asBytes(data);
-  const parsed = parseElf(bytes);
+  const original = asBytes(data);
+  const parsed = parseElf(original);
+  const bytes = rom ? original : await inflateCompressedSections(original);
   return {
     name,
     ranges: parsed.ranges,
     symbols: parsed.symbols,
-    sha256: await sha256Hex(bytes),
+    sha256: await sha256Hex(original),
     rom,
     lines: rom ? [] : readLineTable(bytes),
+    dwarf: rom ? undefined : readDwarf(bytes),
+    machine: parsed.machine,
+    frameTable: rom ? undefined : loadFrameTable(bytes),
   };
+}
+
+/**
+ * Read `.debug_frame`, or `.eh_frame` when `.debug_frame` is missing or unreadable.
+ * @param {Uint8Array} bytes ELF image.
+ * @returns {FrameTable | undefined} Parsed table, or undefined when neither section can be used.
+ */
+function loadFrameTable(bytes: Uint8Array): FrameTable | undefined {
+  const layout = readLayout(bytes);
+  if (layout === null) {
+    return undefined;
+  }
+  const debug = sectionBytes(bytes, layout, ".debug_frame");
+  if (debug !== undefined) {
+    const table = readFrameTable(debug, layout.little);
+    if (table !== undefined) {
+      return table;
+    }
+  }
+  const eh = layout.sections.get(".eh_frame");
+  const section = sectionBytes(bytes, layout, ".eh_frame");
+  if (section === undefined) {
+    return undefined;
+  }
+  return readFrameTable(section, layout.little, { ehFrame: true, sectionAddr: eh?.addr ?? 0 });
 }
 
 /**
@@ -140,9 +175,9 @@ export function readAt(elf: ElfData, addr: number, length?: number): Uint8Array 
 /**
  * Parse section headers. Exported so tests can inspect a fixture without hashing.
  * @param {Uint8Array} bytes ELF bytes.
- * @returns {Pick<LoadedElf, "ranges" | "symbols">} Executable ranges and symbols.
+ * @returns {Pick<LoadedElf, "ranges" | "symbols" | "machine">} Executable ranges, symbols, and machine.
  */
-export function parseElf(bytes: Uint8Array): Pick<LoadedElf, "ranges" | "symbols"> {
+export function parseElf(bytes: Uint8Array): Pick<LoadedElf, "ranges" | "symbols" | "machine"> {
   const sections = readSections(bytes);
   const elf64 = bytes[4] === 2;
   const little = bytes[5] !== 2;
@@ -155,6 +190,7 @@ export function parseElf(bytes: Uint8Array): Pick<LoadedElf, "ranges" | "symbols
     return high * 0x100000000 + low;
   };
   const readAddr = elf64 ? readU64 : (offset: number) => readU32(offset);
+  const machine = readU16(18);
   const ranges = sections
     .filter((section) => (section.flags & SHF_EXECINSTR) !== 0 && section.size > 0)
     .map((section) => ({ start: section.addr, end: section.addr + section.size }));
@@ -194,7 +230,7 @@ export function parseElf(bytes: Uint8Array): Pick<LoadedElf, "ranges" | "symbols
     }
   }
 
-  return { ranges, symbols };
+  return { ranges, symbols, machine };
 }
 
 interface Section {

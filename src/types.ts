@@ -1,3 +1,6 @@
+import type { Dwarf } from "./elf/dwarf/index.js";
+import type { FrameTable } from "./elf/frame-table.js";
+
 /**
  * Port accepted by {@link IDFMonitor}.
  * Web Serial `SerialPort` and esptool-js `WebUSBSerialPort` both satisfy this shape.
@@ -103,8 +106,10 @@ export interface IDFMonitorOptions {
   terminal: MonitorTerminal;
   /** Baud rate used when this monitor opens the port. Default 115200. Fixed for the session. */
   baudRate?: number;
-  /** Chip name. ESP32 uses the longer bootloader delays. Default `esp32`. */
+  /** Chip name. ESP32 revision 0 uses the longer bootloader delays. Default `esp32`. */
   target?: string;
+  /** Chip revision. ESP32 revision 100 and later use the short bootloader delays. Default 0. */
+  revision?: number;
   /** Application ELF, then extra ELFs such as the bootloader. First match wins. */
   elfFiles?: ElfFile[];
   /** ROM ELF used when an address is not in any application image. */
@@ -141,6 +146,8 @@ export interface IDFMonitorOptions {
   encrypted?: boolean;
   /** How long a partial line waits for a newline before it is shown. Default 100. */
   flushIntervalMs?: number;
+  /** Start in-memory log capture when {@link IDFMonitor.start} runs. Default false. */
+  saveLog?: boolean;
   /**
    * Clock used by reset delays and {@link IDFMonitor.sleep}. Tests pass a fake.
    * @param {number} ms Milliseconds to wait.
@@ -159,6 +166,81 @@ export interface AddressFrame {
   path?: string;
   /** 1-based source line from the DWARF line table. */
   line?: number;
+}
+
+/** Why the chip panicked. */
+export type CrashKind = "guru" | "abort" | "legacy-guru";
+
+/** Panic reason collected from the opening crash line. */
+export interface CrashReason {
+  /** Opening line, trimmed. */
+  summary: string;
+  /** `guru`, `legacy-guru`, or `abort`. */
+  kind: CrashKind;
+  /** Core number when the line printed one. */
+  core?: number;
+  /** Exception name from a Guru line. */
+  exception?: string;
+}
+
+/** Faulting program counter, decoded when an ELF is loaded. */
+export interface CrashPc {
+  /** Address as a number. */
+  address: number;
+  /** `0x` plus eight hex digits. */
+  hex: string;
+  /** Innermost decoded location, when lookup succeeds. */
+  frame?: AddressFrame;
+}
+
+/** Flashed digest from `ELF file SHA256:` in the crash session. */
+export interface CrashSha256 {
+  /** Digest printed by the chip. Empty when the SHA line never arrived. */
+  flashed: string;
+  /** True when `flashed` is contained in a loaded ELF digest. */
+  match: boolean;
+  /** Matching local digest, when `match` is true. */
+  built?: string;
+}
+
+/** Reset banner that followed the crash. */
+export interface CrashReset {
+  /** `rst:` value, including the parenthesized name when the chip printed one. */
+  rst: string;
+  /** `boot:` value, including the parenthesized name when the chip printed one. */
+  boot?: string;
+}
+
+/**
+ * Compact crash report for Chat / MCP.
+ * Emitted on `crash-report` when a panic session ends, and again if `rst:` arrives later.
+ */
+export interface CrashReportEvent {
+  /** Incrementing id for this crash. A reset follow-up reuses the same id. */
+  id: number;
+  /** Chip name passed to the monitor. */
+  target: string;
+  /** Application ELF name, when one was loaded. */
+  progName?: string;
+  /** Guru, legacy Guru, or abort reason. */
+  reason: CrashReason;
+  /** Faulting PC. */
+  pc: CrashPc;
+  /**
+   * Decoded backtrace, innermost call first.
+   * Each entry is an inline trace for that program counter, innermost location first.
+   */
+  frames: AddressFrame[][];
+  /** SHA-256 banner from this crash session. */
+  elfSha256: CrashSha256;
+  /** Reset reason, once the next boot line has arrived. */
+  reset?: CrashReset;
+  /** Compact block for Chat. */
+  text: string;
+  /** True when `ELF file SHA256:` closed the session. */
+  complete: boolean;
+  /** Why the report is incomplete, when `complete` is false. */
+  incompleteReason?: string;
 }
 
 /** One DWARF line-table row, covering `[start, end)`. */
@@ -187,6 +269,18 @@ export interface LoadedElf {
   rom: boolean;
   /** Line-table intervals. Empty for a ROM image or an ELF without DWARF. */
   lines: LineInterval[];
+  /**
+   * DWARF reader with inline frames.
+   * Absent for a ROM image, or when the ELF has no usable `.debug_info`.
+   */
+  dwarf?: Dwarf;
+  /** ELF `e_machine`. RISC-V is 243, Xtensa is 94. */
+  machine: number;
+  /**
+   * Call frame information from `.debug_frame`, or from `.eh_frame` when `.debug_frame` is missing.
+   * Absent for a ROM image, or when neither section is readable.
+   */
+  frameTable?: FrameTable;
 }
 
 /** Menu and command-stream actions. */
@@ -241,6 +335,16 @@ export interface MonitorEventMap {
   address: { address: number; trace: AddressFrame[] };
   /** The chip printed `ELF file SHA256:`. */
   "elf-sha256": { flashed: string; match: boolean; built?: string };
+  /**
+   * {@link IDFMonitor.start} ran with no application ELF.
+   * A ROM ELF alone still counts as missing, because it cannot unwind application frames.
+   */
+  "elf-missing": { message: string };
+  /**
+   * A panic session produced a compact crash report.
+   * Independent of `decodePanic`. A later `rst:` line may emit the same id again with `reset` filled.
+   */
+  "crash-report": CrashReportEvent;
   /** A panic register dump started. Only when panic decode is `backtrace`. */
   "panic-start": Record<string, never>;
   /** A panic dump finished, with addresses resolved against the loaded ELFs. */

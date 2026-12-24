@@ -1,6 +1,7 @@
 import { MonitorEmitter } from "./events.js";
-import { SymbolAddressDecoder, formatAddress } from "./elf/address-decoder.js";
+import { AddressHit, SymbolAddressDecoder, formatAddress, formatInline } from "./elf/address-decoder.js";
 import { ElfData, asBytes, indexElf, loadElf } from "./elf/image.js";
+import { formatRiscvBacktrace, unwindPanicElves, UnwindFrame } from "./elf/unwind.js";
 import { ConsoleParser } from "./input/console-parser.js";
 import { describeKey, resolveKeys } from "./input/keys.js";
 import { BinaryLogDecoder } from "./output/binlog.js";
@@ -8,12 +9,13 @@ import { Colorizer, Timestamper } from "./output/color.js";
 import { LineMatcher } from "./output/line-matcher.js";
 import { LineBuffer } from "./output/pipeline.js";
 import { CoredumpDetector } from "./detect/coredump.js";
+import { reportCoreDump } from "./detect/coredump-report.js";
+import { CrashReportCollector } from "./detect/crash-report.js";
 import { GdbStubDetector } from "./detect/gdbstub.js";
 import { PanicDecoder } from "./detect/panic.js";
 import { compareSha256, flashedSha256 } from "./detect/sha256.js";
 import { SignalControl, enterBootloader, hardReset, runCustomReset } from "./serial/reset.js";
 import {
-  AddressFrame,
   ElfFile,
   ExpectTimeoutError,
   LoadedElf,
@@ -49,6 +51,8 @@ export class IDFMonitor {
   private readonly terminal: MonitorTerminal;
   private readonly baudRate: number;
   private readonly target: string;
+  private readonly revision: number;
+  private readonly saveLog: boolean;
   private readonly elfFiles: ElfFile[];
   private readonly romElf?: ArrayBuffer | Uint8Array;
   private readonly noReset: boolean;
@@ -70,18 +74,30 @@ export class IDFMonitor {
   private readonly panic = new PanicDecoder();
   private readonly coredump = new CoredumpDetector();
   private readonly gdb = new GdbStubDetector();
+  private readonly crash: CrashReportCollector;
 
   private outputEnabled = true;
   private timestampsEnabled: boolean;
   private logCapture: string[] | null = null;
   private digests: string[] = [];
   private decoder: SymbolAddressDecoder | null = null;
+  private elves: LoadedElf[] = [];
   private binlog: BinaryLogDecoder | null = null;
   private progName: string | undefined;
   private keySubscription: { dispose(): void } | null = null;
   private reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   private writeQueue: Promise<void> = Promise.resolve();
   private lookback: string[] = [];
+  /** True after a flushed partial line was printed, so the rest of that line is shown too. */
+  private forceLinePrint = false;
+  /** True after a linenoise probe or redraw, when keys are forwarded immediately. */
+  private rawKeys = false;
+  /** Locally edited prompt line, sent only when Enter is pressed. */
+  private lineBuffer = "";
+  /** Incomplete escape sequence from the terminal, ignored while line editing. */
+  private pendingEsc = "";
+  /** Chip echo of the submitted line that should not be printed again. */
+  private suppressEcho = "";
   private waiter: ExpectWaiter | null = null;
   private state: "idle" | "running" | "stopped" = "idle";
   private stopRequested = false;
@@ -105,6 +121,8 @@ export class IDFMonitor {
     this.terminal = options.terminal;
     this.baudRate = options.baudRate ?? 115200;
     this.target = options.target ?? "esp32";
+    this.revision = options.revision ?? 0;
+    this.saveLog = options.saveLog === true;
     this.elfFiles = options.elfFiles ?? [];
     this.romElf = options.romElf;
     this.noReset = options.noReset === true;
@@ -133,6 +151,17 @@ export class IDFMonitor {
       },
       options.flushIntervalMs ?? 100,
       () => this.coredump.active,
+    );
+    this.crash = new CrashReportCollector(
+      {
+        target: this.target,
+        progName: () => this.progName,
+        decoder: () => this.decoder,
+        decodePanic: () => this.decodePanic,
+        digests: () => this.digests,
+        unwind: (text) => this.unwindCapturedPanic(text),
+      },
+      (report) => this.events.emit("crash-report", report),
     );
     this.resetReady();
   }
@@ -191,7 +220,15 @@ export class IDFMonitor {
       this.state = "idle";
       throw error;
     }
+    if (this.elfFiles.length === 0) {
+      this.events.emit("elf-missing", {
+        message: "No application ELF is loaded. Address decode and unwind cannot run.",
+      });
+    }
     this.keySubscription = this.terminal.onData((data) => this.onTerminalData(data));
+    if (this.saveLog && this.logCapture === null) {
+      this.toggleLog();
+    }
     this.loopPromise = this.readLoop(true);
     try {
       await this.ready;
@@ -217,6 +254,7 @@ export class IDFMonitor {
     this.keySubscription?.dispose();
     this.keySubscription = null;
     this.lines.dispose();
+    this.crash.dispose();
     this.clearExpect();
     try {
       await this.reader?.cancel();
@@ -247,6 +285,30 @@ export class IDFMonitor {
    */
   async bootloader(): Promise<void> {
     await this.performBootloader();
+  }
+
+  /**
+   * Ask the page to flash. Same event as the Ctrl+T Ctrl+F menu command.
+   * @returns {void}
+   */
+  flash(): void {
+    this.requestFlash("flash");
+  }
+
+  /**
+   * Ask the page to app-flash. Same event as the Ctrl+T Ctrl+A menu command.
+   * @returns {void}
+   */
+  appFlash(): void {
+    this.requestFlash("app-flash");
+  }
+
+  /**
+   * Ask the page to flash everything. Same event as the Ctrl+T Ctrl+E menu command.
+   * @returns {void}
+   */
+  flashAll(): void {
+    this.requestFlash("flash-all");
   }
 
   /**
@@ -393,6 +455,7 @@ export class IDFMonitor {
       loaded.push(await loadElf("rom.elf", this.romElf, true));
     }
     this.digests = loaded.map((elf) => elf.sha256);
+    this.elves = loaded;
     this.decoder = new SymbolAddressDecoder(loaded);
     this.progName = loaded.find((elf) => !elf.rom)?.name;
     this.binlog = indexed.length > 0 ? new BinaryLogDecoder(indexed) : null;
@@ -525,10 +588,116 @@ export class IDFMonitor {
         continue;
       }
       if (parsed.kind === "bytes") {
-        void this.writeDevice(encoder.encode(parsed.data));
+        if (this.rawKeys) {
+          void this.writeDevice(encoder.encode(parsed.data));
+        } else {
+          this.editLine(key);
+        }
         continue;
       }
       void this.runMenu(parsed.action, parsed.key);
+    }
+  }
+
+  /**
+   * Edit one prompt character locally and send the finished line on Enter.
+   * Arrow-key sequences are ignored so they cannot leak into the chip buffer.
+   * @param {string} key Original terminal character.
+   * @returns {void}
+   */
+  private editLine(key: string): void {
+    if (this.pendingEsc.length > 0 || key === "\x1b") {
+      this.pendingEsc += key;
+      if (this.escapeComplete(this.pendingEsc)) {
+        this.pendingEsc = "";
+      }
+      return;
+    }
+    if (key === "\r" || key === "\n") {
+      const line = this.lineBuffer;
+      this.lineBuffer = "";
+      this.suppressEcho = line;
+      void this.writeDevice(encoder.encode(line + this.eol));
+      return;
+    }
+    if (key === "\x7f" || key === "\b") {
+      if (this.lineBuffer.length === 0) {
+        return;
+      }
+      this.lineBuffer = this.lineBuffer.slice(0, -1);
+      this.writeTerminal("\b \b");
+      return;
+    }
+    const code = key.charCodeAt(0);
+    if (code < 32) {
+      void this.writeDevice(encoder.encode(key));
+      return;
+    }
+    this.lineBuffer += key;
+    this.writeTerminal(key);
+  }
+
+  /**
+   * Whether `sequence` is a complete terminal escape sequence.
+   * @param {string} sequence Bytes collected since ESC.
+   * @returns {boolean} True when the sequence can be discarded.
+   */
+  private escapeComplete(sequence: string): boolean {
+    if (sequence === "\x1b") {
+      return false;
+    }
+    if (sequence.startsWith("\x1b[")) {
+      return sequence.length >= 3 && /[@-~]/.test(sequence[sequence.length - 1]);
+    }
+    if (sequence.startsWith("\x1bO")) {
+      return sequence.length >= 3;
+    }
+    return sequence.length >= 2;
+  }
+
+  /**
+   * Drop the chip echo of a line that was already shown while editing.
+   * @param {string} fragment Chip text about to be printed.
+   * @returns {string} Fragment with the duplicate echo removed.
+   */
+  private withoutSubmittedEcho(fragment: string): string {
+    if (this.suppressEcho.length === 0) {
+      return fragment;
+    }
+    let index = 0;
+    while (index < fragment.length && this.suppressEcho.length > 0) {
+      if (fragment[index] === this.suppressEcho[0]) {
+        this.suppressEcho = this.suppressEcho.slice(1);
+        index += 1;
+        continue;
+      }
+      if (fragment[index] === "\r" || fragment[index] === "\n") {
+        this.suppressEcho = "";
+        break;
+      }
+      this.suppressEcho = "";
+      break;
+    }
+    return fragment.slice(index);
+  }
+
+  /**
+   * Enter raw key forwarding after the chip starts a linenoise console.
+   * @param {string} fragment Chip text.
+   * @returns {void}
+   */
+  private noteInteractiveConsole(fragment: string): void {
+    if (this.rawKeys) {
+      return;
+    }
+    if (
+      fragment.includes("\x1b[5n") ||
+      fragment.includes("\x1b[6n") ||
+      (fragment.includes("\r") && fragment.includes("\x1b["))
+    ) {
+      this.rawKeys = true;
+      this.lineBuffer = "";
+      this.pendingEsc = "";
     }
   }
 
@@ -603,7 +772,13 @@ export class IDFMonitor {
    * @returns {Promise<void>} Resolves when the sequence has finished.
    */
   private async performBootloader(): Promise<void> {
-    const kind = await enterBootloader(this.signals(), this.target, this.safeInfo().usbProductId, this.customReset);
+    const kind = await enterBootloader(
+      this.signals(),
+      this.target,
+      this.safeInfo().usbProductId,
+      this.customReset,
+      this.revision,
+    );
     if (kind === "invalid") {
       this.note("Invalid custom reset sequence");
       return;
@@ -634,12 +809,15 @@ export class IDFMonitor {
   /**
    * Decode one chip fragment. Detectors run before the print filter.
    * @param {string} fragment Text, including a trailing newline when it has one.
-   * @param {boolean} newline True when the fragment ends a line.
+   * @param {boolean} newline True when the fragment ends a log line with LF.
    * @returns {void}
    */
   private handleFragment(fragment: string, newline: boolean): void {
+    this.noteInteractiveConsole(fragment);
+    const finished = newline && fragment.endsWith("\n");
     const stripped = fragment.replace(/\r|\n/g, "");
     this.remember(stripped);
+    this.crash.push(stripped);
 
     if (this.decodeCoredumps) {
       const step = this.coredump.push(stripped);
@@ -656,10 +834,12 @@ export class IDFMonitor {
         return;
       } else if (step?.kind === "end") {
         this.events.emit("coredump", { base64: step.base64, progName: this.progName });
+        void this.printCoreDump(step.lines);
       }
     }
 
     let panicText: string | null = null;
+    let unwound: UnwindFrame[] | undefined;
     if (this.decodePanic) {
       const panic = this.panic.push(stripped);
       if (panic === "start") {
@@ -667,14 +847,27 @@ export class IDFMonitor {
         this.note("Stack dump detected");
       } else if (panic === "done") {
         panicText = this.panic.text();
+        unwound = this.unwindCapturedPanic(panicText);
+        if (unwound === undefined) {
+          this.replayStack(this.panic.stackLines);
+        } else {
+          this.writeTerminal(formatRiscvBacktrace(unwound));
+        }
       }
     }
 
     const gdb = this.gdb.push(stripped);
-    this.printChip(fragment, newline, stripped, this.panic.suppressing);
+    this.printChip(fragment, finished, stripped, this.panic.suppressing);
     if (panicText !== null) {
-      const frames = this.decoder?.addressesIn(panicText) ?? [];
-      this.events.emit("panic", { text: panicText, frames });
+      if (unwound !== undefined) {
+        this.events.emit("panic", {
+          text: panicText,
+          frames: unwound.map((frame) => frame.locations[0] ?? { address: frame.pc, func: "??" }),
+        });
+      } else {
+        const hits = this.decoder?.addressesIn(panicText) ?? [];
+        this.events.emit("panic", { text: panicText, frames: hits.map((hit) => hit.trace[0]) });
+      }
     }
     if (gdb && "packet" in gdb) {
       this.paused = true;
@@ -691,7 +884,7 @@ export class IDFMonitor {
   /**
    * Filter, color, timestamp, and decorate one fragment.
    * @param {string} fragment Original fragment, including its newline.
-   * @param {boolean} newline Whether the fragment ends a line.
+   * @param {boolean} newline Whether the fragment ends a log line with LF.
    * @param {string} stripped Fragment without CR or LF.
    * @param {boolean} forceHide True while a panic stack dump is being captured.
    * @returns {void}
@@ -701,7 +894,11 @@ export class IDFMonitor {
     if (flashed) {
       const compared = compareSha256(flashed, this.digests);
       this.events.emit("elf-sha256", { flashed, match: compared.match, built: compared.built });
-      if (!compared.match) {
+      if (this.digests.length === 0) {
+        this.note(
+          "ELF file not found. You need to build & flash the project before running 'monitor', and the binary on the device must match the one in the build directory exactly.",
+        );
+      } else if (!compared.match) {
         this.note(`ELF SHA256 mismatch, flashed ${flashed}`);
       }
     }
@@ -710,28 +907,81 @@ export class IDFMonitor {
       this.events.emit("host-command", { type: host[1], args: host[2] ?? "" });
     }
 
-    const printed = this.outputEnabled && !forceHide && this.matcher.match(stripped);
+    const printed = this.outputEnabled && !forceHide && (this.forceLinePrint || this.matcher.match(stripped));
+    this.forceLinePrint = !newline && printed;
     this.events.emit("line", { text: stripped, printed });
     if (!printed) {
       return;
     }
-    this.writeTerminal(this.stamper.apply(this.colorizer.apply(fragment)));
+    const visible = this.withoutSubmittedEcho(fragment);
+    if (visible.length === 0) {
+      return;
+    }
+    this.writeTerminal(this.stamper.apply(this.colorizer.apply(visible)));
     if (!this.decodeAddresses || !this.decoder) {
       return;
     }
-    for (const frame of this.decoder.push(stripped, newline)) {
-      this.emitAddress(frame);
+    for (const hit of this.decoder.push(stripped, newline)) {
+      this.emitAddress(hit);
     }
   }
 
   /**
-   * Write a resolved address under the chip line and emit it.
-   * @param {AddressFrame} frame Resolved program counter.
+   * Parse a finished UART dump and print registers, threads, memory, and task backtraces.
+   * On failure the muted base64 body is written back to the terminal.
+   * @param {string[]} lines Printed dump lines, without the START and END markers.
+   * @returns {Promise<void>} Resolves when the report or the reprinted body has been written.
+   */
+  private async printCoreDump(lines: string[]): Promise<void> {
+    try {
+      const text = await reportCoreDump(lines, this.elves, this.digests);
+      this.writeTerminal(text);
+      this.stamper.forceStart();
+    } catch {
+      for (const line of lines) {
+        this.writeTerminal(`${line}\n`);
+      }
+      this.stamper.forceStart();
+    }
+  }
+
+  /**
+   * Unwind a RISC-V panic against every application ELF whose ranges cover `MEPC`.
+   * Xtensa images are left to address annotation of `Backtrace:` PCs.
+   * @param {string} panicText Captured dump.
+   * @returns {UnwindFrame[] | undefined} Frames when unwind succeeds.
+   */
+  private unwindCapturedPanic(panicText: string): UnwindFrame[] | undefined {
+    return unwindPanicElves(this.elves, panicText);
+  }
+
+  /**
+   * Show a held stack dump after unwind failed.
+   * @param {string[]} lines `Stack memory:` and the hex rows that followed it.
    * @returns {void}
    */
-  private emitAddress(frame: AddressFrame): void {
-    this.events.emit("address", { address: frame.address, trace: [frame] });
-    this.writeTerminal(`--- ${formatAddress(frame)}\n`);
+  private replayStack(lines: string[]): void {
+    for (const line of lines) {
+      const printed = this.outputEnabled && this.matcher.match(line);
+      this.events.emit("line", { text: line, printed });
+      if (printed) {
+        this.writeTerminal(this.stamper.apply(this.colorizer.apply(`${line}\n`)));
+      }
+    }
+  }
+
+  /**
+   * Write a resolved address and its inline callers under the chip line, then emit the chain.
+   * @param {AddressHit} hit Resolved program counter, innermost frame first.
+   * @returns {void}
+   */
+  private emitAddress(hit: AddressHit): void {
+    this.events.emit("address", { address: hit.address, trace: hit.trace });
+    const [inner, ...outers] = hit.trace;
+    this.writeTerminal(`--- ${formatAddress(inner)}\n`);
+    for (const frame of outers) {
+      this.writeTerminal(`--- ${formatInline(frame)}\n`);
+    }
   }
 
   /**

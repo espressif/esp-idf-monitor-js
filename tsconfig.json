@@ -15,7 +15,8 @@
   },
   "typedocOptions": {
     "entryPoints": ["src/index.ts"],
-    "out": "docs"
+    "out": "docs",
+    "excludePrivate": true
   },
   "include": ["src/**/*"]
 }

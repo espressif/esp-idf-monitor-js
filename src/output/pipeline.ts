@@ -3,7 +3,7 @@ export interface LineSink {
   /**
    * Receive one piece of chip text.
    * @param {string} fragment Text, including its newline when it has one.
-   * @param {boolean} newline True when `fragment` ends a line. False for a timed-out partial line.
+   * @param {boolean} newline True when `fragment` ends a log line. False for a partial or interactive fragment.
    * @returns {void}
    */
   push(fragment: string, newline: boolean): void;
@@ -17,6 +17,9 @@ export interface LineSink {
 /**
  * Assemble serial bytes into lines. A partial line is flushed after `flushIntervalMs`
  * unless a core dump is in progress, because espcoredump treats a blank line as the end.
+ * A trailing CR is held until LF arrives, so a CRLF split across serial reads stays one line.
+ * Backspace, DEL, CSI sequences, and a CR that is already followed by more text are
+ * cursor-editing output, so they are shown immediately and are not treated as log lines.
  */
 export class LineBuffer {
   private decoder = new TextDecoder("utf-8", { fatal: true });
@@ -58,13 +61,8 @@ export class LineBuffer {
       return;
     }
     this.pending += text;
-    if (this.pending.startsWith("\u001b[5n")) {
-      this.emit(this.pending, false);
-      this.pending = "";
-      this.clearTimer();
-      return;
-    }
     this.drain();
+    this.emitInteractive();
     this.armTimer();
   }
 
@@ -78,11 +76,13 @@ export class LineBuffer {
 
   /**
    * Emit every complete line, keeping a trailing fragment that has no newline.
+   * A trailing CR is kept as well, because the matching LF may arrive in the next read.
+   * A CR followed by more text is cursor motion, not a line ending.
    * @returns {void}
    */
   private drain(): void {
     while (this.pending.length > 0) {
-      const match = /\r\n|\n|\r/.exec(this.pending);
+      const match = /\r\n|\n/.exec(this.pending);
       if (!match) {
         return;
       }
@@ -92,6 +92,34 @@ export class LineBuffer {
       this.sink.push(line, true);
     }
     this.clearTimer();
+  }
+
+  /**
+   * Show prompt editing and terminal queries without waiting for a newline.
+   * A trailing CR is left in place so a split CRLF can still join.
+   * @returns {void}
+   */
+  private emitInteractive(): void {
+    if (this.pending.length === 0 || this.coredumpActive() || !this.isInteractive(this.pending)) {
+      return;
+    }
+    const line = this.pending;
+    this.pending = "";
+    this.clearTimer();
+    this.sink.push(line, false);
+  }
+
+  /**
+   * Whether `text` is cursor editing or a terminal query rather than a log line.
+   * @param {string} text Pending chip text.
+   * @returns {boolean} True when the text should be shown immediately.
+   */
+  private isInteractive(text: string): boolean {
+    if (text.includes("\b") || text.includes("\x7f") || text.includes("\u001b[")) {
+      return true;
+    }
+    const cr = text.indexOf("\r");
+    return cr !== -1 && cr < text.length - 1;
   }
 
   /**
@@ -123,15 +151,5 @@ export class LineBuffer {
       clearTimeout(this.timer);
       this.timer = null;
     }
-  }
-
-  /**
-   * Forward one fragment.
-   * @param {string} fragment Text to emit.
-   * @param {boolean} newline Whether it ends a line.
-   * @returns {void}
-   */
-  private emit(fragment: string, newline: boolean): void {
-    this.sink.push(fragment, newline);
   }
 }
